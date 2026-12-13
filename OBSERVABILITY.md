@@ -262,7 +262,7 @@ released its locks, the logger of the component writes, at error level:
 | Field | Value |
 |---|---|
 | message | `<prefix>: callback did not return normally`; the prefix is `openadr` for the client and the VTN, `webhook`, `mqtt`, `websocket` or `discovery` |
-| `callback` | what was called: `Notify`, `Dial`, `Metrics.OnReceived`, `SendConfirmed done`, `SenderConfig.HTTPClient`, `WebhookSender.Verify`, `Config.Authorizer`, `Store`, `Outbox.Deliveries`, `Config.Now`, `Logger`, ... |
+| `callback` | what was called: `Notify`, `Dial`, `Broker.Tokens`, `Broker.TLS`, `Metrics.OnReceived`, `SendConfirmed done`, `SenderConfig.HTTPClient`, `WebhookSender.Verify`, `Config.Authorizer`, `Store`, `Outbox.Deliveries`, `Config.Now`, `Logger`, ... |
 | `value` | what it ended with |
 | `stack` | the stack of the goroutine where it ended |
 
