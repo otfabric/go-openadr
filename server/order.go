@@ -421,7 +421,7 @@ func (s *Server) announceLoss(object openadr.ObjectType, owner string, lost int)
 	s.warnLater("openadr: notifications were dropped because too many were waiting to be handed over",
 		slog.String("object", string(object)), slog.String("client", owner), slog.Int("lost_before", lost))
 	if m := s.lossMetrics; m != nil {
-		s.observations.Post("NotificationLossMetrics.OnNotificationsLost", func() { m.OnNotificationsLost(object, lost) })
+		s.securityReports.Post("NotificationLossMetrics.OnNotificationsLost", func() { m.OnNotificationsLost(object, lost) })
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 
 	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/internal/guard"
+	"github.com/otfabric/go-openadr/internal/lane"
 )
 
 // The bounds of what the VTN waits for, when Config leaves them zero.
@@ -40,8 +41,13 @@ const (
 	// answered 503 at once.
 	mostWaiting = 16
 	// observationQueue is how many log entries of the VTN's own goroutines
-	// wait for the Logger: past it they are dropped and counted.
+	// and NotificationMetrics callbacks wait: past it they are dropped and
+	// counted.
 	observationQueue = 256
+	// securityQueue is how many security reports (NotificationLossMetrics,
+	// OnAuthorization for a notification) wait, apart from observationQueue: past it they are dropped and
+	// counted (ServerStats.SecurityEventsDropped).
+	securityQueue = 64
 )
 
 // ServerStats is what a VTN gave up waiting for, and what it refused, so
@@ -92,12 +98,23 @@ type ServerStats struct {
 	// waiting when Shutdown had let the VTN hand over what waited for as
 	// long as it does.
 	NotificationsDropped, HandoffsDiscarded uint64
-	// ObservationsDropped counts log entries of the VTN's own goroutines
-	// (the outbox) that were dropped because 256 were waiting for the
-	// Logger; ObservationsDiscarded those still waiting when Shutdown ran
-	// out of time.
+	// ObservationsDropped counts the log entries of the VTN's own
+	// goroutines (the hand-offs and the outbox) and the NotificationMetrics
+	// callbacks that were dropped because 256 were waiting, and the
+	// security reports counted in SecurityEventsDropped;
+	// ObservationsDiscarded those still waiting when Shutdown ran out of
+	// time, SecurityEventsDiscarded included. They are the totals.
 	ObservationsDropped   uint64
 	ObservationsDiscarded uint64
+	// SecurityEventsDropped counts the security reports
+	// (NotificationLossMetrics.OnNotificationsLost, and Config.OnAuthorization
+	// for a decision about a notification) dropped because 64 were
+	// waiting. They wait apart from the log entries and the ordinary
+	// metrics, which never take their places (otfabric/engineering
+	// OBS-R03); SecurityEventsDiscarded counts those still waiting when
+	// Shutdown ran out of time. Since v0.16.0.
+	SecurityEventsDropped   uint64
+	SecurityEventsDiscarded uint64
 	// ShutdownAbandoned counts what a Shutdown (or Close) stopped waiting
 	// for when its context or its own bound ended: the goroutine of the outbox, the
 	// hand-offs being made, each WebSocket still being served, and a log
@@ -125,20 +142,22 @@ type stats struct {
 // Stats returns what the VTN gave up waiting for, and what it refused; see
 // ServerStats.
 func (s *Server) Stats() ServerStats {
-	ls := s.observations.Stats()
+	ls, rs := s.observations.Stats(), s.securityReports.Stats()
 	return ServerStats{
-		AbandonedCalls:         s.stats.abandoned.Load(),
-		AbandonedCallsRunning:  uint64(s.stuckRunning()),
-		CallsRefused:           s.stats.refused.Load(),
-		UncertainWrites:        s.stats.uncertain.Load(),
-		ReservationTimeouts:    s.reserved.timeouts.Load(),
-		ReservationsRefused:    s.reserved.refused.Load(),
-		NotificationsUndecided: s.stats.undecided.Load(),
-		NotificationsDropped:   s.stats.notificationsDropped.Load(),
-		HandoffsDiscarded:      s.stats.handoffsDiscarded.Load(),
-		ObservationsDropped:    ls.Dropped,
-		ObservationsDiscarded:  ls.Discarded,
-		ShutdownAbandoned:      s.stats.shutdown.Load(),
+		AbandonedCalls:          s.stats.abandoned.Load(),
+		AbandonedCallsRunning:   uint64(s.stuckRunning()),
+		CallsRefused:            s.stats.refused.Load(),
+		UncertainWrites:         s.stats.uncertain.Load(),
+		ReservationTimeouts:     s.reserved.timeouts.Load(),
+		ReservationsRefused:     s.reserved.refused.Load(),
+		NotificationsUndecided:  s.stats.undecided.Load(),
+		NotificationsDropped:    s.stats.notificationsDropped.Load(),
+		HandoffsDiscarded:       s.stats.handoffsDiscarded.Load(),
+		ObservationsDropped:     ls.Dropped + rs.Dropped,
+		ObservationsDiscarded:   ls.Discarded + rs.Discarded,
+		SecurityEventsDropped:   rs.Dropped,
+		SecurityEventsDiscarded: rs.Discarded,
+		ShutdownAbandoned:       s.stats.shutdown.Load(),
 	}
 }
 
@@ -352,9 +371,17 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			left += serving()
 		}
 	}
-	err := s.observations.Close(ctx)
-	if err != nil && s.observations.Stats().Abandoned > 0 {
-		left++
+	// The security reports first: the failure of one is logged on the
+	// observation lane.
+	var err error
+	for _, l := range []*lane.Lane{s.securityReports, s.observations} {
+		e := l.Close(ctx)
+		if e != nil && l.Stats().Abandoned > 0 {
+			left++
+		}
+		if err == nil {
+			err = e
+		}
 	}
 	if left > 0 {
 		s.stats.shutdown.Add(uint64(left))

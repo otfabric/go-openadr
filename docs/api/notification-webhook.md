@@ -162,7 +162,9 @@ type Metrics interface {
 }
 ```
 
-Metrics receives a callback for what becomes of each notification given to a Sender: exactly one of the three. The callbacks run one at a time, in order, on a goroutine of the Sender's own that does nothing else, and never on a goroutine that delivers notifications: one that blocks holds up the callbacks after it, and no delivery. Up to ObservationQueue callbacks and log entries wait for that goroutine; past that they are dropped and counted (SenderStats.ObservationsDropped). Stats counts what happened whatever becomes of the callbacks.
+Metrics receives a callback for what becomes of each notification given to a Sender: exactly one of the three. The callbacks never run on a goroutine that delivers notifications: one that blocks holds up the callbacks after it, and no delivery. Stats counts what happened whatever becomes of the callbacks.
+
+OnFailed and OnDropped are security reports (a notification given up on, with the error of a refusal or of a TLS verification; a queue full): they run one at a time, in order, on a goroutine of the Sender's own that never calls the Logger, and up to 64 of them wait; past that they are dropped and counted (SenderStats.SecurityEventsDropped). OnDelivered runs, with the log entries, on another goroutine of the Sender's own, on which up to ObservationQueue wait; past that they are dropped and counted (SenderStats.ObservationsDropped). So log entries and OnDelivered never take the places of the security reports, nor does one that blocks hold them up (otfabric/engineering OBS-R03). Each goroutine keeps the order of its own callbacks; the order between the two is not kept, and a callback of one may run while one of the other does: an implementation must be safe for concurrent use (since v0.16.0; up to v0.15.x the three ran one at a time, in order).
 
 A callback that does not return normally is logged at error level, as "webhook: callback did not return normally" with the fields callback, value and stack, and the Sender goes on as if it had returned. So are the done function of SendConfirmed and the handler of the Logger, which loses that entry.
 
@@ -297,8 +299,10 @@ type Sender struct {
 	// webhook host, and for all of them. perOwner bounds those of one
 	// owner, and ownerInFlight its requests on their way.
 
-	// observe runs the Metrics and the Logger's handler; dones runs done
-	// functions. Neither is ever waited for by a worker.
+	// observe runs OnDelivered and the Logger's handler; reports runs the
+	// security reports (OnFailed, OnDropped) and never the Logger's
+	// handler; dones runs done functions. None is ever waited for by a
+	// worker.
 
 	// signalled when there is work, or nothing left
 	// closed: no more notifications are accepted. stopping: Close ran out
@@ -438,9 +442,10 @@ type SenderConfig struct {
 	// Metrics receives a callback for every notification; see Metrics. Nil
 	// disables them.
 	Metrics Metrics
-	// ObservationQueue is how many callbacks of the Metrics and log
-	// entries may wait for the goroutine that makes them; 256 when zero.
-	// Past that they are dropped and counted.
+	// ObservationQueue is how many callbacks of the Metrics (OnDelivered)
+	// and log entries may wait for the goroutine that makes them; 256 when
+	// zero. Past that they are dropped and counted. The security reports,
+	// OnFailed and OnDropped, wait apart from them: see Metrics.
 	ObservationQueue int
 }
 ```
@@ -468,9 +473,13 @@ type SenderStats struct {
 	// lets it.
 	RequestsNotMade uint64
 	// ObservationsDropped counts callbacks of the Metrics and log entries
-	// not made because ObservationQueue were waiting; ObservationsDiscarded
-	// those still waiting when Close ran out of time.
-	ObservationsDropped, ObservationsDiscarded uint64
+	// not made because ObservationQueue (or, for the security reports, 64)
+	// were waiting; ObservationsDiscarded those still waiting when Close
+	// ran out of time. They are the totals: SecurityEventsDropped and
+	// SecurityEventsDiscarded count the security reports among them
+	// (OnFailed, OnDropped; see Metrics). Since v0.16.0.
+	ObservationsDropped, ObservationsDiscarded     uint64
+	SecurityEventsDropped, SecurityEventsDiscarded uint64
 	// AbandonedCallbacks is the number of callbacks (Metrics, Logger's
 	// handler, done functions) still running that Close did not wait for,
 	// and AbandonedCallbacksTotal counts every callback Close stopped

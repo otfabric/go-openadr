@@ -291,8 +291,13 @@ A component whose goroutines deliver, publish, read a connection or answer
 queries does not make its callbacks and log entries there: it hands them
 to `internal/lane`, a bounded queue with a goroutine of its own, and counts
 what does not fit, so that a slow handler holds up other callbacks and not
-the protocol. What it drops, discards or gives up waiting for is counted by
-a `Stats` method that needs neither a logger nor metrics.
+the protocol. Its security reports go to a second lane
+(`lane.NewReporting`), which never calls the Logger and hands the failure
+of a report to the first, so that log entries and ordinary callbacks cannot
+take the reports' places (OBS-R03; see
+[OBSERVABILITY.md](OBSERVABILITY.md#security-event-capacity)). What it
+drops, discards or gives up waiting for is counted by a `Stats` method that
+needs neither a logger nor metrics.
 
 On the client, a call goes through one place (`core.call`): it is where a
 call is counted, logged and retried, and so a call is one unit to all

@@ -18,7 +18,10 @@
 // behind once it is idle. A call that panics or calls runtime.Goexit costs
 // that call: it is reported through the Logger, by a call posted to the
 // lane like any other, and the lane goes on (after a Goexit, on a new
-// goroutine).
+// goroutine). A lane made by NewReporting never calls the Logger: it hands
+// such a failure to a function, which posts it to another lane, so that a
+// Logger that blocks cannot hold the calls of this one (the security
+// reports of a component, otfabric/engineering OBS-R03).
 package lane
 
 import (
@@ -57,6 +60,9 @@ type call struct {
 type Lane struct {
 	max int
 	log guard.Logger
+	// failed, when set, takes the failures of calls instead of log; it is
+	// called without mu held, on the lane's goroutine.
+	failed func(*guard.Failure)
 
 	mu       sync.Mutex
 	queue    []call
@@ -85,6 +91,14 @@ type waiter struct {
 // 1). Failures of calls are reported through log.
 func New(n int, log guard.Logger) *Lane {
 	return &Lane{max: max(n, 1), log: log}
+}
+
+// NewReporting returns a lane on which at most max optional calls wait (at
+// least 1), and which never calls a Logger: the failure of a call that
+// does not return normally is handed to failed, on the lane's goroutine,
+// which must not wait (it posts the report to another lane).
+func NewReporting(n int, failed func(*guard.Failure)) *Lane {
+	return &Lane{max: max(n, 1), failed: failed}
 }
 
 // Post queues an optional call, and reports whether it was queued: not
@@ -180,6 +194,11 @@ func (l *Lane) invoke(c call) {
 		if returned {
 			return
 		}
+		if l.failed != nil {
+			// Before the call is accounted for: a Close that has seen the
+			// lane end has seen the failure handed over.
+			l.failed(guard.NewFailure(c.name, guard.Goexit))
+		}
 		l.mu.Lock()
 		l.inCall = false
 		l.done()
@@ -188,15 +207,19 @@ func (l *Lane) invoke(c call) {
 		} else {
 			go l.run()
 		}
-		if !c.report {
+		if !c.report && l.failed == nil {
 			l.reportLocked(guard.NewFailure(c.name, guard.Goexit))
 		}
 		l.mu.Unlock()
 	}()
 	if fail := guard.Try(c.name, c.f); fail != nil && !c.report {
-		l.mu.Lock()
-		l.reportLocked(fail)
-		l.mu.Unlock()
+		if l.failed != nil {
+			l.failed(fail)
+		} else {
+			l.mu.Lock()
+			l.reportLocked(fail)
+			l.mu.Unlock()
+		}
 	}
 	returned = true
 }

@@ -429,7 +429,7 @@ func TestPublisherObservationsBounded(t *testing.T) {
 	}
 	close(b.release)
 	released = true
-	eventually(t, "the Metrics caught up", func() bool { return !p.obs.lane.Running() })
+	eventually(t, "the Metrics caught up", func() bool { return !p.obs.lane.Running() && !p.obs.security.Running() })
 }
 
 // A notification that arrives once the Subscriber is closed is counted as

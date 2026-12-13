@@ -155,10 +155,19 @@ type Config struct {
 	// refuse them: see Authorizer. Nil asks nothing.
 	Authorizer Authorizer
 	// OnAuthorization receives every decision of the Authorizer; see
-	// AuthorizationDecision. It runs on a goroutine of its own while the
-	// goroutine that asked waits for it, and must return at once. One that
-	// does not return normally is logged and changes nothing. It needs an
-	// Authorizer: New fails without one.
+	// AuthorizationDecision. For a decision about a request it runs on a
+	// goroutine of its own while the request's goroutine waits for it, and
+	// must return at once. A decision about a notification is a security
+	// report: it is handed over once the decision has been had, outside
+	// its bound, to the VTN's goroutine of security reports
+	// (NotificationLossMetrics), on which nothing waits; up to 64 reports
+	// wait there, and past that they are dropped and counted
+	// (ServerStats.SecurityEventsDropped). One that blocks holds up the
+	// reports after it, and neither the notification nor the write (since
+	// v0.16.0; up to v0.15.x it ran within the bound of the decision, and
+	// one that blocked refused the notification). One that does not return
+	// normally is logged and changes nothing. It needs an Authorizer: New
+	// fails without one.
 	OnAuthorization func(AuthorizationDecision)
 	// OnRequestDone receives what became of every request, once it has
 	// been answered or has ended without an answer; see RequestReport. It
@@ -313,9 +322,14 @@ type Server struct {
 	// goroutines are made with it.
 	ctx    context.Context
 	cancel context.CancelFunc
-	// observations writes the log entries of the VTN's own goroutines.
-	observations *lane.Lane
-	stats        stats
+	// observations writes the log entries of the VTN's own goroutines and
+	// makes the NotificationMetrics callbacks; securityReports makes the
+	// security reports (NotificationLossMetrics, OnAuthorization for a
+	// notification), with capacity of its own, and never calls the
+	// Logger: the failure of a report is logged on observations
+	// (otfabric/engineering OBS-R03).
+	observations, securityReports *lane.Lane
+	stats                         stats
 	// lossMetrics is told of notifications dropped before a hand-off.
 	lossMetrics NotificationLossMetrics
 	// The gates of the mechanisms of the application's and of the outbox's
@@ -424,6 +438,7 @@ func newServer(cfg Config) (*Server, error) {
 	s.authorizerHook = decide.NewHook("Config.Authorizer", decisionsMost, decisionsPerSource)
 	s.verifyHook = decide.NewHook("WebhookSender.Verify", decisionsMost, decisionsPerSource)
 	s.observations = lane.New(observationQueue, s.logger)
+	s.securityReports = lane.NewReporting(securityQueue, s.reportLater)
 	if cfg.Outbox != nil {
 		sender, ok := cfg.Webhooks.(ConfirmingSender)
 		if !ok {

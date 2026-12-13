@@ -1,5 +1,55 @@
 # go-openadr Releases
 
+## v0.16.0
+
+**Date:** 2026-12-13
+**Previous release:** v0.15.0
+
+A minor release that adopts otfabric/engineering policy 1.11 and its review rule OBS-R03 (security-event admission capacity): where a component hands its observations to goroutines of its own, its security reports now have a goroutine and a queue of their own, apart from the log entries and the ordinary Metrics callbacks, and their losses are counted apart. It also stops `server.Config.OnAuthorization` from changing the outcome of a notification (OBS-R02). The policy pin moves from 1.7 to 1.11 (otfabric-policy v1.11.2, shared workflows v3.10.0, docsync v0.6.1). No dependency changes.
+
+Who notices: openadrctl, openadr-interop and any program that embeds the VTN or uses the webhook sender, the MQTT publisher or subscriber or the WebSocket subscriber with `Metrics`, or sets `OnAuthorization`. See Breaking: the security reports run on another goroutine than the other callbacks and the log entries, so the order between them is no longer kept and they may run at the same time; and `OnAuthorization` is told of decisions about notifications after the decision, without the write waiting for it.
+
+### Breaking
+
+- **The security reports have a goroutine and a queue of their own** (OBS-R03). Before: every Metrics callback and log entry of a component waited behind one bound of 256 (`ObservationQueue` for the webhook sender), one at a time, in order: a log handler or an ordinary callback that blocked, or a flood of log entries (a warning per notification dropped, say), took the places of the reports that came after, and `ObservationsDropped` did not say which were lost. Now the security reports wait, at most 64, on a goroutine that never writes a log entry; a report that does not return normally is logged on the goroutine of the log entries. The reports are, by component: the VTN's `NotificationLossMetrics.OnNotificationsLost` and `Config.OnAuthorization` for a decision about a notification; the webhook sender's `OnFailed` and `OnDropped`; the MQTT publisher's and subscriber's `OnConnected`, `OnDisconnected`, `OnDropped` and `LateAckMetrics.OnLateAck`; the WebSocket subscriber's `OnConnected` and `OnDisconnected`. Each goroutine keeps its order, and the order between the two is not kept: an MQTT `OnPublished` can come after the `OnDisconnected` of a later connection, a webhook `OnDelivered` after the `OnFailed` of a later notification, a log entry after the report of the same event. A callback of one goroutine may run while one of the other does: the webhook `Metrics` and the VTN's `NotificationMetrics` with `NotificationLossMetrics`, which ran one at a time, must be safe for concurrent use. `AbandonedCallbacks` can be one more than before (one per goroutine) when `Close` or `Shutdown` runs out of time. Who notices: a `Metrics` that relied on the order or the serialisation of its callbacks, or that is not safe for concurrent use. There is no option to bring back the shared queue (ADR-0022).
+- **`server.Config.OnAuthorization` is told of a decision about a notification after the decision, and nothing waits for it.** Before: it ran inside the bounded call of the `Authorizer` (`NotificationTimeout`): one that blocked made the decision time out, refused the notification (`NotificationsUndecided`) and kept a place of the subscriber's decisions while it ran, so that the next notifications were refused too. Now: once the decision has been had, it is handed to the VTN's goroutine of security reports, outside the bound and the place of the decision; the notification and the write do not wait for it. Up to 64 wait; past that they are dropped and counted (`ServerStats.SecurityEventsDropped`). A decision that comes after `NotificationTimeout` is still reported as `ended`, once its call has returned. A decision about a request is unchanged: `OnAuthorization` runs while the request waits. Who notices: a program whose `OnAuthorization` expects decisions about notifications on the goroutine of the write, before it is answered.
+
+### Added
+
+- `server`: `ServerStats.SecurityEventsDropped`, `SecurityEventsDiscarded`.
+- `notification/webhook`: `SenderStats.SecurityEventsDropped`, `SecurityEventsDiscarded`.
+- `notification/mqtt`: `PublisherStats` and `SubscriberStats` `SecurityEventsDropped`, `SecurityEventsDiscarded`.
+- `notification/websocket`: `Stats.SecurityEventsDropped`, `SecurityEventsDiscarded`.
+
+`ObservationsDropped` and `ObservationsDiscarded` stay the totals: they count the security reports too.
+
+### Fixed
+
+- **An `OnAuthorization` that blocks no longer refuses notifications** (OBS-R02: an observation cannot change an outcome). See Breaking.
+
+### Tests
+
+New, deterministic (`testing/synctest` and gates the test opens; none depends on the speed of the machine). Each fails at v0.15.0 or does not compile there (the counters it reads are new), but `TestLateNotificationDecisionReportedAsEnded`, which holds behaviour that was already there:
+
+- `server` (`seccapacity_internal_test.go`): `TestOBSR03_OrdinarySaturationLeavesSecurityReports`, `TestOBSR03_SecurityFloodIsBoundedAndCounted`, `TestOBSR03_SecurityReportFailureLoggedOnTheLogLane`, `TestOBSR03_ShutdownWithBothLanesBlocked`. `authorize_test.go`: `TestBlockingOnAuthorizationLeavesTheNotification` (an `OnAuthorization` that blocks leaves the notification delivered and the next write answered), `TestLateNotificationDecisionReportedAsEnded`.
+- `notification/webhook` (`seccapacity_test.go`): `TestSenderOBSR03_OrdinarySaturationLeavesSecurityReports`, `TestSenderOBSR03_SecurityFloodIsBoundedAndCounted`, `TestSenderOBSR03_SecurityReportFailureLoggedOnTheLogLane`, `TestSenderOBSR03_CloseWithBothLanesBlocked`.
+- `notification/mqtt` (`seccapacity_test.go`): `TestPublisherOBSR03_OrdinarySaturationLeavesSecurityReports`, `TestOBSR03_SecurityFloodIsBoundedAndCounted` (publisher and subscriber), `TestPublisherOBSR03_SecurityReportFailureLoggedOnTheLogLane`, `TestPublisherOBSR03_CloseWithBothLanesBlocked`.
+- `notification/websocket` (`seccapacity_test.go`): `TestOBSR03_OrdinarySaturationLeavesSecurityReports`, `TestOBSR03_SecurityFloodIsBoundedAndCounted`, `TestOBSR03_SecurityReportFailureLoggedOnTheLogLane`, `TestOBSR03_ShutdownWithBothLanesBlocked`.
+- `internal/lane`: `TestReportingLane`.
+- Changed: `TestPublisherObservationsBounded` and the abandonment test of `notification/mqtt` wait for both lanes to end. `TestOutboxFollowsTheSubscription` (`server`) waits for the delivery to be removed, not only for the warning, which the outbox writes first: it failed about once in ten runs, also at v0.15.0's parent 89f3278. `TestBrokerTokensBlocked` (`notification/mqtt`, v0.15.0) waits for the connection attempt it gave up on to end, and its token source then fails: the attempt outlived the test and read `dialBroker` while the next test replaced it, a data race of the tests that `go test -race -count=3` found on Linux.
+
+### Documentation
+
+- OBSERVABILITY.md: a section "Security-event capacity" (which callbacks are security reports, their capacity, the counts apart, order and shutdown); the counters and the security-relevant facts updated. TESTING.md: a section with the OBS-R03 tests. API.md, ARCHITECTURE.md, LIMITATIONS.md and the doc comments of the types they name; docs/api regenerated.
+- LIMITATIONS.md "Verification" named cB-Sigma openadr v0.2.0; the pinned image has v0.2.1, as INTEROP.md says.
+
+### Verification
+
+- `make check` (coverage 96.4%), `make chaos`, `go test -race -count=3` on the changed packages, `otfabric-policy check .` (compliant at 1.11).
+- On Linux with Go 1.26, in a container, with the race detector: `internal/lane`, `server`, `client`, `e2e`, the three notification packages, and `notification/mqtt` three times at `-count=3`.
+
+---
+
 ## v0.15.0
 
 **Date:** 2026-12-13
@@ -19,6 +69,8 @@ Who notices: a program that subscribes to a VTN's MQTT notifications with a bear
 - `client`: `TestToken` (the token a request sends, renewed after a 401, the token endpoint's refusal, a static source, none).
 - `notification/mqtt`: `TestBrokerTokens` (a source that fails and one that panics do not reach the broker; a dropped connection asks again), `TestBrokerTokensBlocked` (a source that does not return is given up with the attempt).
 - `e2e`: `TestMQTTBearerToken`, a VTN announcing `OAUTH2_BEARER_TOKEN` with a broker that logs clients in by their token: the VEN logs in with its own and receives its notifications; its token under another client's ID is refused.
+
+---
 
 ## v0.14.0
 

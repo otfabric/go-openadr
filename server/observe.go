@@ -74,8 +74,17 @@ type NotificationMetrics interface {
 }
 
 // NotificationLossMetrics is an optional extension of Metrics. Its
-// callback runs on a goroutine of the VTN's own, with the other callbacks
-// of the hand-offs (see NotificationMetrics).
+// callback is a security report: it runs on a goroutine of the VTN's own
+// that never calls the Logger, one call at a time, with the decisions
+// about notifications that Config.OnAuthorization receives, and never
+// while a hand-off or a response waits for it. At most 64 reports wait;
+// past that they are dropped and counted (ServerStats.SecurityEventsDropped).
+// The log entries and the NotificationMetrics callbacks wait apart and
+// never take their places, nor does one that blocks hold them up
+// (otfabric/engineering OBS-R03); the order between the two goroutines is
+// not kept, and OnNotificationsLost may run while OnNotification does.
+// Since v0.16.0: up to v0.15.x it ran with the NotificationMetrics
+// callbacks and the log entries, one at a time.
 type NotificationLossMetrics interface {
 	// OnNotificationsLost is called before a notification of an object
 	// is handed over for a subscriber, when lostBefore notifications of

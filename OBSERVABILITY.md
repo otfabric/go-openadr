@@ -50,11 +50,13 @@ WebSocket subscriber, the advertiser and the VTN's outbox hand their
 entries to a goroutine of the component's own, which writes them one at a
 time, in order, after the event: a handler that blocks holds up the
 entries after it, and no delivery, publish, connection or answer. At most
-256 entries and Metrics callbacks wait for that goroutine
+256 entries and ordinary Metrics callbacks wait for that goroutine
 (`webhook.SenderConfig.ObservationQueue`; 64 entries for the advertiser);
 past that they are dropped, and counted in `Stats` (see
-[Counters](#counters)). A test or a program that reads the log right after
-an event waits for its entry.
+[Counters](#counters)). The security reports of the same components go to
+another goroutine, which never writes a log entry (see
+[Security-event capacity](#security-event-capacity)). A test or a program
+that reads the log right after an event waits for its entry.
 
 ### The webhook handler
 
@@ -144,7 +146,7 @@ The same value may implement three extensions:
 | Interface | Callback | When |
 |---|---|---|
 | `server.NotificationMetrics` | `OnNotification(mechanism, object, operation)` | a notification is handed to a mechanism: `WEBHOOK`, `MQTT` or `WEBSOCKET`; once per webhook request, per message to the broker, per WebSocket. It runs on the VTN's goroutine of observations, one call at a time with the log entries of the VTN's own goroutines, after the write it is for may have been answered; at most 256 wait, past which they are dropped and counted (`ObservationsDropped`) |
-| `server.NotificationLossMetrics` | `OnNotificationsLost(object, lostBefore)` | before the next notification of an object is handed over for a subscriber, when `lostBefore` of them were dropped because too many waited to be handed over (`ServerStats.NotificationsDropped`); also logged as a warning with `lost_before`. On the same goroutine as `OnNotification` |
+| `server.NotificationLossMetrics` | `OnNotificationsLost(object, lostBefore)` | before the next notification of an object is handed over for a subscriber, when `lostBefore` of them were dropped because too many waited to be handed over (`ServerStats.NotificationsDropped`); also logged as a warning with `lost_before`. A security report: on the VTN's goroutine of security reports, not that of `OnNotification` (see [Security-event capacity](#security-event-capacity)) |
 | `server.SocketMetrics` | `OnSocketOpened()`, `OnSocketClosed(reason)` | a client's WebSocket opens, and ends: `closed` (by the client, or lost), `slow` (its queue was full), `shutdown` |
 
 `OnNotification` says what the VTN *decided* to send. What became of it is
@@ -196,15 +198,15 @@ dropped.
 
 | Who | Method | Counters |
 |---|---|---|
-| VTN | `(*server.Server).Stats()`, `server.ServerStats` | `AbandonedCalls`: calls of the application's code it stopped waiting for (the store calls of a write after `StoreTimeout`, the reads and `Authorizer` decisions that prepare notifications after `NotificationTimeout`, the calls of `Config.Webhooks` and the MQTT `Publisher` that hand a notification over after `NotificationTimeout`, the outbox's `Outbox`, `Store`, sender and `Now`); `AbandonedCallsRunning`: those of them still running; `CallsRefused`: calls not made because one of the same kind for the same owner, or 16 in all, given up on still ran, or because their bound had ended (a read of the preparation fails, a decision about a notification refuses, a write is answered 503 at once); `UncertainWrites`: writes answered 504 whose store had not answered; `ReservationTimeouts`, `ReservationsRefused`: writes answered 503 after `WriteWait`, or at once with 16 waiting for the same object; `NotificationsUndecided`; `NotificationsDropped`: notifications not handed over, because too many waited for the same object and subscriber, for the subscriber or in all, or because a call of the same mechanism (of the webhook sender: for the same subscriber, or 8 in all) that was given up on had not returned; `HandoffsDiscarded`: those still waiting after `Shutdown` had let them be handed over for up to 2 seconds; `ObservationsDropped`, `ObservationsDiscarded`: log entries of the VTN's own goroutines and `OnNotification` calls; `ShutdownAbandoned`: what a `Shutdown` or `Close` left running |
+| VTN | `(*server.Server).Stats()`, `server.ServerStats` | `AbandonedCalls`: calls of the application's code it stopped waiting for (the store calls of a write after `StoreTimeout`, the reads and `Authorizer` decisions that prepare notifications after `NotificationTimeout`, the calls of `Config.Webhooks` and the MQTT `Publisher` that hand a notification over after `NotificationTimeout`, the outbox's `Outbox`, `Store`, sender and `Now`); `AbandonedCallsRunning`: those of them still running; `CallsRefused`: calls not made because one of the same kind for the same owner, or 16 in all, given up on still ran, or because their bound had ended (a read of the preparation fails, a decision about a notification refuses, a write is answered 503 at once); `UncertainWrites`: writes answered 504 whose store had not answered; `ReservationTimeouts`, `ReservationsRefused`: writes answered 503 after `WriteWait`, or at once with 16 waiting for the same object; `NotificationsUndecided`; `NotificationsDropped`: notifications not handed over, because too many waited for the same object and subscriber, for the subscriber or in all, or because a call of the same mechanism (of the webhook sender: for the same subscriber, or 8 in all) that was given up on had not returned; `HandoffsDiscarded`: those still waiting after `Shutdown` had let them be handed over for up to 2 seconds; `ObservationsDropped`, `ObservationsDiscarded`: log entries of the VTN's own goroutines, `OnNotification` calls and the security reports, the totals; `SecurityEventsDropped`, `SecurityEventsDiscarded`: the security reports among them (`OnNotificationsLost`, `OnAuthorization` for a notification); `ShutdownAbandoned`: what a `Shutdown` or `Close` left running |
 | VTN decision hooks | `(*server.Server).DecisionStats()`, `server.ServerDecisionStats` | per hook (`Validator`, `Limiter`, `Authorizer`, `Verify`): `Running`, `Abandoned`, `AbandonedTotal`, `Late` (returned after the VTN stopped waiting), `NotCalled` (refused without a call) |
 | Webhook handler | `(*webhook.Handler).DecisionStats()`, `webhook.DecisionStats` | the same, for `Authorize` |
 | JWT validator | `(*auth.JWTValidator).Stats()`, `auth.JWTStats` | `AbandonedFetches`, `AbandonedFetchesTotal`: fetches of the key set given up on; `AbandonedClockCalls`, `AbandonedClockCallsTotal`: calls of `JWTConfig.Now` given up on |
 | VEN and BL clients | `(*client.VEN).TokenStats()`, `(*client.BL).TokenStats()`, `client.TokenStats` | `AbandonedFetches`, `AbandonedFetchesTotal`: token requests given up on |
 | VEN and BL notification streams | `(*client.VEN).StreamStats()`, `(*client.BL).StreamStats()`, `client.StreamStats` | `TLSSessionsDropped`: session tickets not handed to the `ClientSessionCache` of the transport's TLS configuration, because 16 waited for its `Put` |
-| Webhook sender | `(*webhook.Sender).Stats()`, `webhook.SenderStats` | `Delivered`, `Failed`, `Dropped`; `AbandonedRequests`: requests of a `SenderConfig.HTTPClient` given up a second after their `Timeout`; `AbandonedRequestsRunning`: those of them still running; `RequestsNotMade`: attempts failed without a request while one of them ran for the same host, or four times `Workers` in all; `ObservationsDropped`, `ObservationsDiscarded`; `AbandonedCallbacks`, `AbandonedCallbacksTotal` |
-| MQTT publisher | `(*mqtt.Publisher).Stats()`, `mqtt.PublisherStats` | `Published`, `Dropped`, `Discarded` (given up by `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded`, `AbandonedCallbacks`, `AbandonedCallbacksTotal`; `AbandonedDials`, `AbandonedDialsTotal`: connection attempts given up on; `TLSSessionsDropped`: session tickets not handed to the `ClientSessionCache` of `Broker.TLS`, because 16 waited for its `Put` |
-| MQTT subscriber | `(*mqtt.Subscriber).Stats()`, `mqtt.SubscriberStats` | `Received`, `Delivered` (handed to `Notify`), `Dropped`, `Discarded` (received and not handed to `Notify` before `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded`, `AbandonedCallbacks`, `AbandonedCallbacksTotal`, `AbandonedDials`, `AbandonedDialsTotal`, `TLSSessionsDropped` |
+| Webhook sender | `(*webhook.Sender).Stats()`, `webhook.SenderStats` | `Delivered`, `Failed`, `Dropped`; `AbandonedRequests`: requests of a `SenderConfig.HTTPClient` given up a second after their `Timeout`; `AbandonedRequestsRunning`: those of them still running; `RequestsNotMade`: attempts failed without a request while one of them ran for the same host, or four times `Workers` in all; `ObservationsDropped`, `ObservationsDiscarded` (the totals), `SecurityEventsDropped`, `SecurityEventsDiscarded` (`OnFailed`, `OnDropped` among them); `AbandonedCallbacks`, `AbandonedCallbacksTotal` |
+| MQTT publisher | `(*mqtt.Publisher).Stats()`, `mqtt.PublisherStats` | `Published`, `Dropped`, `Discarded` (given up by `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded` (the totals), `SecurityEventsDropped`, `SecurityEventsDiscarded` (`OnConnected`, `OnDisconnected`, `OnDropped`, `OnLateAck` among them), `AbandonedCallbacks`, `AbandonedCallbacksTotal`; `AbandonedDials`, `AbandonedDialsTotal`: connection attempts given up on; `TLSSessionsDropped`: session tickets not handed to the `ClientSessionCache` of `Broker.TLS`, because 16 waited for its `Put` |
+| MQTT subscriber | `(*mqtt.Subscriber).Stats()`, `mqtt.SubscriberStats` | `Received`, `Delivered` (handed to `Notify`), `Dropped`, `Discarded` (received and not handed to `Notify` before `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded`, `SecurityEventsDropped`, `SecurityEventsDiscarded`, `AbandonedCallbacks`, `AbandonedCallbacksTotal`, `AbandonedDials`, `AbandonedDialsTotal`, `TLSSessionsDropped` |
 | WebSocket subscriber | `(*websocket.Subscriber).Stats()`, `websocket.Stats` | as the MQTT subscriber, without `LateAcks`, `AbandonedDials` and `TLSSessionsDropped` (those of its stream are the client's `StreamStats`) |
 | Advertiser | `(*discovery.Advertiser).Stats()`, `discovery.AdvertiserStats` | `SendFailures`, `ReceiveFailures`, `LogEntriesDropped`, `LogEntriesDiscarded`, `AbandonedLogCalls`, `AbandonedLogCallsTotal` |
 
@@ -215,6 +217,10 @@ log entries that did not fit in the queue of the goroutine that makes them;
 then (at most one per goroutine that makes them). A growing
 `ObservationsDropped` means a Metrics or a log handler slower than what it
 reports on; the callbacks then undercount, the other counters do not.
+`SecurityEventsDropped` and `SecurityEventsDiscarded` count the security
+reports among them (since v0.16.0): a growing `SecurityEventsDropped` is a
+consumer of security reports slower than they come, whatever the log and
+the ordinary metrics do.
 
 ## Security-relevant facts
 
@@ -224,10 +230,17 @@ as a log line, by four callbacks. Each is off unless set, costs nothing then
 v0.9.1, and the 9 that the bounded call of the required `Validator` adds
 since v0.14.0), runs on a goroutine of its own while the caller waits, and cannot
 change an outcome: one that does not return normally is logged as below and
-the answer stands. A decision about a notification that has not come within
+the answer stands. The exception to "while the caller waits" is
+`OnAuthorization` for a decision about a notification: it is a security
+report, handed to the VTN's goroutine of security reports once the decision
+has been had, outside its bound, and nothing waits for it (since v0.16.0; up
+to v0.15.x it ran within the bound of the decision, and one that blocked
+made the decision time out and refused the notification,
+`TestBlockingOnAuthorizationLeavesTheNotification`). A decision about a
+notification that has not come within
 `server.Config.NotificationTimeout` refuses it: it is counted
 (`ServerStats.NotificationsUndecided`), and reported to `OnAuthorization`
-as `ended` if it comes later.
+as `ended` if it comes later (`TestLateNotificationDecisionReportedAsEnded`).
 
 | Callback | Value | Stage | Key |
 |---|---|---|---|
@@ -247,6 +260,58 @@ and `SocketMetrics` the configured `Metrics` implements, and so which of
 their callbacks are called: a wrapper that embeds a `Metrics` implements
 neither, and its `OnNotification` and socket callbacks are silently never
 called.
+
+### Security-event capacity
+
+Where a component hands its observations to goroutines of its own, the
+security reports have a goroutine and a queue of their own, apart from the
+log entries and the ordinary Metrics callbacks (otfabric/engineering
+OBS-R03, since v0.16.0). The goroutine of the reports never writes a log
+entry: a report that does not return normally is logged on the goroutine of
+the log entries, as [below](#callbacks-that-do-not-return-normally), and the
+reports go on. So a log handler or an ordinary callback that blocks, or a
+flood of log entries (a warning per notification dropped, say), neither
+takes the places of the reports nor holds them up; a report consumer that
+blocks holds up the reports after it, and not the log or the ordinary
+callbacks.
+
+| Component | Security reports (64 wait) | Ordinary (256 wait) | Counted apart |
+|---|---|---|---|
+| VTN | `NotificationLossMetrics.OnNotificationsLost`; `Config.OnAuthorization` for a decision about a notification | `NotificationMetrics.OnNotification`; the log entries of the hand-offs and the outbox | `ServerStats.SecurityEventsDropped`, `SecurityEventsDiscarded` |
+| Webhook sender | `OnFailed` (with the error: a refusal, a TLS verification that failed), `OnDropped` | `OnDelivered`; the log entries (`ObservationQueue` wait) | `SenderStats.SecurityEventsDropped`, `SecurityEventsDiscarded` |
+| MQTT publisher, subscriber | `OnConnected`, `OnDisconnected(err)`, `OnDropped`, `LateAckMetrics.OnLateAck` | `OnPublished`; the log entries (a refused connection, a message that is not a notification, ...) | `PublisherStats`, `SubscriberStats`: `SecurityEventsDropped`, `SecurityEventsDiscarded` |
+| WebSocket subscriber | `OnConnected`, `OnDisconnected(err)` | the log entries (a warning per notification dropped, a lost connection, ...) | `Stats.SecurityEventsDropped`, `SecurityEventsDiscarded` |
+
+The callbacks a component makes on the goroutine of the operation they
+observe (`OnRequestDone`, `OnAuthorization` for a request, `OnReceived`,
+`SocketMetrics`) are not queued, and are not in this table.
+
+- **Admission.** A report is queued unless 64 reports wait; then it is
+  dropped and counted in `SecurityEventsDropped`. The log entries and
+  ordinary callbacks have their own bound and never count against it.
+- **Totals.** `ObservationsDropped` and `ObservationsDiscarded` stay the
+  totals: they count the reports too, so that a dashboard on the total
+  sees every loss, and `SecurityEventsDropped` says how many of them were
+  security reports.
+- **Order.** Each goroutine keeps the order of what it was handed. The
+  order between the two is not kept: an `OnPublished` can come after the
+  `OnDisconnected` of a later connection, a log entry after the report of
+  the event it is about, a failure of a report after the reports that
+  followed it.
+- **Shutdown.** `Close` and `Shutdown` close the goroutine of the reports
+  first, then that of the log entries (which logs the failures of the
+  reports), both within the same bound as before. What still waits when the
+  bound ends is discarded and counted (`SecurityEventsDiscarded` for the
+  reports), and a callback in progress on either is abandoned and counted
+  as before: `AbandonedCallbacks` can be one more than before, one per
+  goroutine.
+- **Flooding.** A flood of reports costs at most 64 queued calls per
+  component; the rest are counted, and the ordinary callbacks and the log
+  go on.
+
+The tests are `TestOBSR03_*`, `TestSenderOBSR03_*` and `TestPublisherOBSR03_*`
+in `server`, `notification/webhook`, `notification/mqtt` and
+`notification/websocket` (see [TESTING.md](TESTING.md)).
 
 ## Callbacks that do not return normally
 

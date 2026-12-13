@@ -118,7 +118,7 @@ func TestPublisherCloseAbandonsACallback(t *testing.T) {
 
 	release()
 	eventually(t, "the end of the abandoned callback", func() bool {
-		return p.Stats().AbandonedCallbacks == 0 && !p.obs.lane.Running()
+		return p.Stats().AbandonedCallbacks == 0 && !p.obs.lane.Running() && !p.obs.security.Running()
 	})
 	if n := m.published.Load(); n != 1 {
 		t.Fatalf("OnPublished called %d times, want only the first: the second was discarded", n)

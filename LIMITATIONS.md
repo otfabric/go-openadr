@@ -47,9 +47,15 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   made after the event, on a goroutine of the component's own, one at a
   time. At most 256 wait (`SenderConfig.ObservationQueue` for the webhook
   sender, 64 for the advertiser); past that they are dropped, and only the
-  component's `Stats` counts them. A program that needs every count reads
-  `Stats`, not the callbacks. One that blocks holds up those after it; it
-  is not ended, and `Close` abandons it.
+  component's `Stats` counts them. The security reports (such as
+  `OnFailed`, `OnDisconnected`, `OnNotificationsLost`) wait apart, on a
+  goroutine of their own: at most 64, past which they are dropped and
+  counted in `SecurityEventsDropped` (see
+  [OBSERVABILITY.md](OBSERVABILITY.md#security-event-capacity)); the order
+  between them and the other callbacks and log entries is not kept. A
+  program that needs every count reads `Stats`, not the callbacks. One
+  that blocks holds up those after it on its goroutine; it is not ended,
+  and `Close` abandons it.
 - The done functions of `webhook.Sender.SendConfirmed` and `SendFor` run
   one at a time: one that blocks delays the others, though no delivery,
   and keeps its notification counted against the queue, so that the
@@ -218,7 +224,7 @@ not cover:
 - Tested against the images of
   [otfabric/openadr-interop](https://github.com/otfabric/openadr-interop),
   pinned by digest: OpenLEADR v0.2.8 and v0.1.4, the ElaadNL openadr3-client
-  2.4.2, cB-Sigma openadr v0.2.0, Avahi 0.8, and four MQTT brokers. The matrix, with how and where each
+  2.4.2, cB-Sigma openadr v0.2.1, Avahi 0.8, and four MQTT brokers. The matrix, with how and where each
   row last ran, is in [INTEROP.md](INTEROP.md#matrix). Mosquitto, NanoMQ,
   HiveMQ CE and EMQX were tested with this module's own publisher and
   subscriber. Apple mDNSResponder and the specification-driven conformance suite

@@ -258,7 +258,13 @@ func TestOutboxFollowsTheSubscription(t *testing.T) {
 	if token != "new" || sentB {
 		t.Errorf("sent with token %q, and to the URL that is no longer named: %v", token, sentB)
 	}
-	list, _ := mem.Deliveries(ctx)
+	// The warning is written before the delivery is removed: wait for the
+	// removal.
+	var list []storage.Delivery
+	eventually(t, "the delivery to the other URL removed", func() bool {
+		list, _ = mem.Deliveries(ctx)
+		return len(list) <= 1
+	})
 	if len(list) != 1 || list[0].ID != "d-a" {
 		t.Errorf("recorded: %+v", list)
 	}

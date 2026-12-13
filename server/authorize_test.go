@@ -827,3 +827,88 @@ func TestRequestReportAnonymous(t *testing.T) {
 		t.Errorf("%d %+v", r.status, rep)
 	}
 }
+
+// An OnAuthorization that blocks on the decision about a notification
+// changes no outcome: the decision allowed, and the notification is
+// delivered while the callback still blocks; a later write of the same
+// object is answered. Up to v0.15.x OnAuthorization ran within the bound
+// of the decision, and a callback that blocked made the decision time out
+// and refused the notification (otfabric/engineering OBS-R02).
+func TestBlockingOnAuthorizationLeavesTheNotification(t *testing.T) {
+	hooks := &recordingHooks{}
+	release := make(chan struct{})
+	var blocked atomic.Bool
+	cfg := bounded(server.Config{Store: storage.NewMemory(), Webhooks: hooks,
+		Authorizer: func(context.Context, *server.AuthorizationRequest) error { return nil },
+		OnAuthorization: func(d server.AuthorizationDecision) {
+			if d.Notification != nil && d.Outcome == server.DecisionAllowed && blocked.CompareAndSwap(false, true) {
+				<-release
+			}
+		}}, 0, 0, time.Second)
+	vtn := newBoundedVTN(t, cfg)
+	// Before Close, which waits for the callback.
+	t.Cleanup(sync.OnceFunc(func() { close(release) }))
+	id := created(t, vtn, "/programs", `{"programName":"p"}`)
+	subscribeWebhook(t, vtn, "bl", "PROGRAM", "UPDATE", "https://example.com/hook")
+
+	first := put(vtn, "/programs/"+id, `{"programName":"first"}`)
+	eventually(t, "OnAuthorization to block", blocked.Load)
+	eventually(t, "the notification", func() bool { return len(hooks.sent()) == 1 })
+	if r := answer(t, "the write", 10*time.Second, first); r.Code != http.StatusOK {
+		t.Fatalf("update: %d %s", r.Code, r.Body)
+	}
+	if r := call(vtn, "PUT", "/programs/"+id, "bl", `{"programName":"second"}`); r.status != http.StatusOK {
+		t.Fatalf("second update: %d %s", r.status, r.body)
+	}
+	eventually(t, "the second notification", func() bool { return len(hooks.sent()) == 2 })
+	if st := statsOf(vtn); st.NotificationsUndecided != 0 {
+		t.Errorf("NotificationsUndecided = %d, want 0", st.NotificationsUndecided)
+	}
+}
+
+// A decision about a notification that comes after NotificationTimeout is
+// reported to OnAuthorization as ended, once its call has returned, and the
+// notification is not sent.
+func TestLateNotificationDecisionReportedAsEnded(t *testing.T) {
+	hooks := &recordingHooks{}
+	stuck := make(chan struct{})
+	release := sync.OnceFunc(func() { close(stuck) })
+	t.Cleanup(release)
+	var mu sync.Mutex
+	var decisions []server.AuthorizationDecision
+	vtn := newBoundedVTN(t, bounded(server.Config{Store: storage.NewMemory(), Webhooks: hooks,
+		Authorizer: func(_ context.Context, ar *server.AuthorizationRequest) error {
+			if ar.Notification != nil {
+				<-stuck
+			}
+			return nil
+		},
+		OnAuthorization: func(d server.AuthorizationDecision) {
+			if d.Notification != nil {
+				mu.Lock()
+				decisions = append(decisions, d)
+				mu.Unlock()
+			}
+		}}, 0, 0, 300*time.Millisecond))
+	id := created(t, vtn, "/programs", `{"programName":"p"}`)
+	subscribeWebhook(t, vtn, "bl", "PROGRAM", "UPDATE", "https://example.com/hook")
+	if r := answer(t, "an update whose notification is not decided", 10*time.Second, put(vtn, "/programs/"+id, `{"programName":"held"}`)); r.Code != 200 {
+		t.Fatalf("update: %d %s", r.Code, r.Body)
+	}
+	release()
+	eventually(t, "the late decision", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(decisions) == 1
+	})
+	settled(t, vtn)
+	mu.Lock()
+	d := decisions[0]
+	mu.Unlock()
+	if d.Outcome != server.DecisionEnded || !errors.Is(d.Err, server.ErrDecisionEnded) {
+		t.Errorf("late decision %+v, want ended", d)
+	}
+	if n := len(hooks.sent()); n != 0 {
+		t.Errorf("%d notifications sent after a late decision", n)
+	}
+}

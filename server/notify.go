@@ -203,23 +203,56 @@ func (p *prep) allowed(clientID string, readsAll bool, sub subject, body []byte,
 	if s.authorizer == nil {
 		return true
 	}
-	// decide reports a decision that comes after p.ctx ended as ended.
-	ok, fail, returned, refused := within(s, &s.decisionGate, clientID, p.ctx, "Config.Authorizer", func() bool {
-		return s.notificationAllowed(p.ctx, clientID, readsAll, sub, body, nd, p.report)
-	})
+	// The decision is handed to the lane of the security reports once the
+	// bounded call has returned, outside the decision gate: an
+	// OnAuthorization that blocks cannot make the decision late, refuse the
+	// notification, keep a place in the gate or hold up the write (since
+	// v0.16.0). One that came after the call was given up on is handed over
+	// as ended, from the goroutine that made it once it has left the gate.
+	// decision is written by the goroutine of the call before it returns,
+	// and read only after.
+	var (
+		decision AuthorizationDecision
+		have     bool
+	)
+	late := func() {
+		if have {
+			s.reportNotificationDecision(asEnded(decision))
+		}
+	}
+	ok, fail, returned, refused := withinThen(s, &s.decisionGate, clientID, p.ctx, "Config.Authorizer", func() bool {
+		return s.notificationAllowed(p.ctx, clientID, readsAll, sub, body, nd, p.report, func(d AuthorizationDecision) {
+			decision, have = d, true
+		})
+	}, late)
 	switch {
 	case refused:
 		s.stats.undecided.Add(1)
 		return false
 	case fail != nil:
 		p.report(fail)
+		if have {
+			s.reportNotificationDecision(decision)
+		}
 		return false
 	case !returned:
 		s.stats.abandoned.Add(1)
 		s.stats.undecided.Add(1)
 		return false
 	}
+	if have {
+		s.reportNotificationDecision(decision)
+	}
 	return ok
+}
+
+// asEnded is d as reported when the notification it allowed was not sent
+// because the decision came too late.
+func asEnded(d AuthorizationDecision) AuthorizationDecision {
+	if d.Outcome == DecisionAllowed {
+		d.Outcome, d.Err = DecisionEnded, ErrDecisionEnded
+	}
+	return d
 }
 
 // subscribers prepares the notifications of the subscriptions to webhooks

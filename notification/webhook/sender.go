@@ -67,20 +67,37 @@ type SenderConfig struct {
 	// Metrics receives a callback for every notification; see Metrics. Nil
 	// disables them.
 	Metrics Metrics
-	// ObservationQueue is how many callbacks of the Metrics and log
-	// entries may wait for the goroutine that makes them; 256 when zero.
-	// Past that they are dropped and counted.
+	// ObservationQueue is how many callbacks of the Metrics (OnDelivered)
+	// and log entries may wait for the goroutine that makes them; 256 when
+	// zero. Past that they are dropped and counted. The security reports,
+	// OnFailed and OnDropped, wait apart from them: see Metrics.
 	ObservationQueue int
 }
 
+// securityQueue is how many security reports of the Metrics (OnFailed,
+// OnDropped) wait, apart from ObservationQueue.
+const securityQueue = 64
+
 // Metrics receives a callback for what becomes of each notification given
-// to a Sender: exactly one of the three. The callbacks run one at a time,
-// in order, on a goroutine of the Sender's own that does nothing else, and
-// never on a goroutine that delivers notifications: one that blocks holds
-// up the callbacks after it, and no delivery. Up to ObservationQueue
-// callbacks and log entries wait for that goroutine; past that they are
-// dropped and counted (SenderStats.ObservationsDropped). Stats counts
-// what happened whatever becomes of the callbacks.
+// to a Sender: exactly one of the three. The callbacks never run on a
+// goroutine that delivers notifications: one that blocks holds up the
+// callbacks after it, and no delivery. Stats counts what happened whatever
+// becomes of the callbacks.
+//
+// OnFailed and OnDropped are security reports (a notification given up
+// on, with the error of a refusal or of a TLS verification; a queue full):
+// they run one at a time, in order, on a goroutine of the Sender's own
+// that never calls the Logger, and up to 64 of them wait; past that they
+// are dropped and counted (SenderStats.SecurityEventsDropped). OnDelivered
+// runs, with the log entries, on another goroutine of the Sender's own, on
+// which up to ObservationQueue wait; past that they are dropped and counted
+// (SenderStats.ObservationsDropped). So log entries and OnDelivered never
+// take the places of the security reports, nor does one that blocks hold
+// them up (otfabric/engineering OBS-R03). Each goroutine keeps the order
+// of its own callbacks; the order between the two is not kept, and a
+// callback of one may run while one of the other does: an implementation
+// must be safe for concurrent use (since v0.16.0; up to v0.15.x the three
+// ran one at a time, in order).
 //
 // A callback that does not return normally is logged at error level, as
 // "webhook: callback did not return normally" with the fields callback,
@@ -120,9 +137,13 @@ type SenderStats struct {
 	// lets it.
 	RequestsNotMade uint64
 	// ObservationsDropped counts callbacks of the Metrics and log entries
-	// not made because ObservationQueue were waiting; ObservationsDiscarded
-	// those still waiting when Close ran out of time.
-	ObservationsDropped, ObservationsDiscarded uint64
+	// not made because ObservationQueue (or, for the security reports, 64)
+	// were waiting; ObservationsDiscarded those still waiting when Close
+	// ran out of time. They are the totals: SecurityEventsDropped and
+	// SecurityEventsDiscarded count the security reports among them
+	// (OnFailed, OnDropped; see Metrics). Since v0.16.0.
+	ObservationsDropped, ObservationsDiscarded     uint64
+	SecurityEventsDropped, SecurityEventsDiscarded uint64
 	// AbandonedCallbacks is the number of callbacks (Metrics, Logger's
 	// handler, done functions) still running that Close did not wait for,
 	// and AbandonedCallbacksTotal counts every callback Close stopped
@@ -168,9 +189,11 @@ type Sender struct {
 	// webhook host, and for all of them. perOwner bounds those of one
 	// owner, and ownerInFlight its requests on their way.
 	perHost, total, perOwner, ownerInFlight int
-	// observe runs the Metrics and the Logger's handler; dones runs done
-	// functions. Neither is ever waited for by a worker.
-	observe, dones *ilane.Lane
+	// observe runs OnDelivered and the Logger's handler; reports runs the
+	// security reports (OnFailed, OnDropped) and never the Logger's
+	// handler; dones runs done functions. None is ever waited for by a
+	// worker.
+	observe, reports, dones *ilane.Lane
 
 	mu   sync.Mutex
 	cond *sync.Cond // signalled when there is work, or nothing left
@@ -324,6 +347,14 @@ func (s *Sender) metric(callback string, f func(Metrics)) {
 	}
 }
 
+// securityMetric is metric for a security report, on the report lane.
+func (s *Sender) securityMetric(callback string, f func(Metrics)) {
+	if s.cfg.Metrics != nil {
+		m := s.cfg.Metrics
+		s.reports.Post(callback, func() { f(m) })
+	}
+}
+
 // RefusedError is what SendConfirmed reports for a notification that
 // another attempt cannot deliver: the webhook answered that it will not
 // take it, or its URL is one the Sender does not send to.
@@ -372,6 +403,7 @@ func NewSender(cfg SenderConfig) *Sender {
 	s.perOwner = max(s.perHost, s.total/8)
 	s.ownerInFlight = max(1, cfg.Workers/8)
 	s.observe = ilane.New(cfg.ObservationQueue, s.logger)
+	s.reports = ilane.NewReporting(securityQueue, s.report)
 	s.dones = ilane.New(1, s.logger)
 	s.cond = sync.NewCond(&s.mu)
 	s.stopped, s.abort = context.WithCancel(context.Background())
@@ -622,7 +654,7 @@ func (s *Sender) SendFor(owner, callbackURL, bearerToken string, body []byte, do
 func (s *Sender) drop(d *delivery, now bool) {
 	s.dropped.Add(1)
 	s.log("webhook: queue full, notification dropped", d.url, nil)
-	s.metric("Metrics.OnDropped", Metrics.OnDropped)
+	s.securityMetric("Metrics.OnDropped", Metrics.OnDropped)
 	err := errors.New("webhook: the queue is full")
 	if now {
 		s.finishNow(d, err)
@@ -854,7 +886,7 @@ func (s *Sender) Close(ctx context.Context) error {
 		s.cond.Broadcast()
 	}
 	s.mu.Unlock()
-	if s.observe.Own() || s.dones.Own() {
+	if s.observe.Own() || s.reports.Own() || s.dones.Own() {
 		go func() { _ = s.wait(ctx) }()
 		return nil
 	}
@@ -888,6 +920,7 @@ func (s *Sender) wait(ctx context.Context) error {
 		<-s.idle
 		// What was given up on is accounted for; the lanes still end.
 		_ = s.dones.Close(ctx)
+		_ = s.reports.Close(ctx)
 		_ = s.observe.Close(ctx)
 		return ctx.Err()
 	}
@@ -895,24 +928,31 @@ func (s *Sender) wait(ctx context.Context) error {
 	// ended, what is still there runs all the same (Must), but Close does
 	// not wait for it.
 	errDones := s.dones.Close(ctx)
+	// The security reports before the observation lane, on which the
+	// failure of one is logged.
+	errReports := s.reports.Close(ctx)
 	errObserve := s.observe.Close(ctx)
 	if errDones != nil {
 		return errDones
+	}
+	if errReports != nil {
+		return errReports
 	}
 	return errObserve
 }
 
 // Stats returns what the Sender counted.
 func (s *Sender) Stats() SenderStats {
-	o, d := s.observe.Stats(), s.dones.Stats()
+	o, r, d := s.observe.Stats(), s.reports.Stats(), s.dones.Stats()
 	return SenderStats{
 		Delivered: s.delivered.Load(), Failed: s.failedCount.Load(), Dropped: s.dropped.Load(),
 		AbandonedRequests:        s.abandonedRequests.Load(),
 		AbandonedRequestsRunning: uint64(s.stuckRunning()),
 		RequestsNotMade:          s.requestsNotMade.Load(),
-		ObservationsDropped:      o.Dropped, ObservationsDiscarded: o.Discarded,
-		AbandonedCallbacks:      o.Abandoned + d.Abandoned,
-		AbandonedCallbacksTotal: o.AbandonedTotal + d.AbandonedTotal,
+		ObservationsDropped:      o.Dropped + r.Dropped, ObservationsDiscarded: o.Discarded + r.Discarded,
+		SecurityEventsDropped: r.Dropped, SecurityEventsDiscarded: r.Discarded,
+		AbandonedCallbacks:      o.Abandoned + r.Abandoned + d.Abandoned,
+		AbandonedCallbacksTotal: o.AbandonedTotal + r.AbandonedTotal + d.AbandonedTotal,
 	}
 }
 
@@ -969,7 +1009,7 @@ func (s *Sender) failed(d *delivery, attempts int, err error) {
 		took = time.Since(d.start)
 	}
 	s.log("webhook: notification not delivered", d.url, err)
-	s.metric("Metrics.OnFailed", func(m Metrics) { m.OnFailed(attempts, took, err) })
+	s.securityMetric("Metrics.OnFailed", func(m Metrics) { m.OnFailed(attempts, took, err) })
 	s.finish(d, err)
 }
 

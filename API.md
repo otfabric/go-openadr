@@ -299,7 +299,7 @@ type Config struct {
 	NotifyReads     bool           // notify subscribers of READ when an object is read
 
 	Authorizer      Authorizer                  // optional: asked before every operation and notification
-	OnAuthorization func(AuthorizationDecision) // optional, needs Authorizer: every decision
+	OnAuthorization func(AuthorizationDecision) // optional, needs Authorizer: every decision; those about notifications as security reports
 	OnRequestDone   func(RequestReport)         // optional: what became of every request
 
 	WriteWait           time.Duration // a write's wait for another write of the same object; 5 s
@@ -317,6 +317,7 @@ func (*Server) MetricsExtensions() MetricsExtensions
 type ServerStats struct {
 	AbandonedCalls, AbandonedCallsRunning, CallsRefused, UncertainWrites, ReservationTimeouts, ReservationsRefused uint64
 	NotificationsUndecided, ObservationsDropped, ObservationsDiscarded, ShutdownAbandoned uint64
+	SecurityEventsDropped, SecurityEventsDiscarded uint64 // the security reports among the observations (since v0.16.0)
 }
 type DecisionStats struct {
 	Running, Abandoned int                    // calls not returned; of them, those given up on
@@ -368,7 +369,7 @@ than once, at the same time, and from a callback.
 - **`StoreTimeout`** bounds the store calls of a write, which run on a goroutine of their own: 10 seconds when zero or less. A write whose store has not answered by then is answered 504 (a client of this module does not repeat a create after it) with the detail `the store did not answer in time; the write may still take effect`. It keeps what it reserved until the store returns; when the store then succeeds, its notifications are sent, and when it fails, none are. `StoreTimeout` also bounds the calls of the `Store` and the `Outbox` that the VTN makes for its outbox: each runs on a goroutine of its own, and one that has not returned by then is given up and counted (`AbandonedCalls`); until it returns, the outbox makes no other call of its kind (see `Outbox` above).
 - **`NotificationTimeout`** bounds the preparation of the notifications of one operation: the reads of the store they need and the decisions of the `Authorizer` about them, each made on a goroutine of its own, 10 seconds when zero or less. A notification whose decision has not come by then is not sent; a read that has not returned costs the notifications that need it. It also bounds each call of `Config.Webhooks` (`Send`, `SendFor`, `SendConfirmed`) and of the MQTT `Publisher` that hands a notification over: one that has not returned by then is given up and counted (`AbandonedCalls`), and until it returns no other call of that mechanism is made for the same subscriber (for the MQTT `Publisher`, the application's own broker, for any), nor of `Config.Webhooks` for another while 8 subscribers each have one: those notifications are dropped and counted (`NotificationsDropped`).
 - **The order of notifications.** The notifications of an object are handed to the mechanisms in the order of its writes, on goroutines of the VTN's own (at most 8, one per subscriber at a time, the subscribers in turn), after the write they are for was answered: a write is answered once its store calls are done (or at `StoreTimeout`, 504) and never waits for a hand-off, its own or another's. The notifications of one write for one subscriber wait with those of at most 63 other writes of the same object, those of at most 2048 writes (an eighth of all) for one subscriber, and those of at most 16384 writes in all; past that the subscriber's own oldest are dropped (when all is full, those of the subscriber with the most waiting) and counted (`NotificationsDropped`), and the next one handed over for that object and subscriber says how many were lost before it (`NotificationLossMetrics.OnNotificationsLost`, and a warning with `lost_before`). `OnNotification` runs on the VTN's goroutine of observations, with its log entries (see [OBSERVABILITY.md](OBSERVABILITY.md#metrics)). `Shutdown` first lets the VTN hand over what waits, and its outbox take up what was posted to it (the sender's answers, the deliveries just recorded), for up to 2 seconds and within its context, with the mechanisms still running; what still waits then is discarded and counted (`HandoffsDiscarded`), and what the outbox recorded stays recorded for the next VTN.
-- **`Stats`** counts what the VTN gave up waiting for and what it refused, from `New` on: `AbandonedCalls`, `UncertainWrites`, `ReservationTimeouts`, `ReservationsRefused`, `NotificationsUndecided`, `NotificationsDropped`, `HandoffsDiscarded`, the log entries and metrics callbacks of the VTN's own goroutines dropped or discarded (`ObservationsDropped`, `ObservationsDiscarded`), and `ShutdownAbandoned`. See [OBSERVABILITY.md](OBSERVABILITY.md#counters).
+- **`Stats`** counts what the VTN gave up waiting for and what it refused, from `New` on: `AbandonedCalls`, `UncertainWrites`, `ReservationTimeouts`, `ReservationsRefused`, `NotificationsUndecided`, `NotificationsDropped`, `HandoffsDiscarded`, the log entries and metrics callbacks of the VTN's own goroutines dropped or discarded (`ObservationsDropped`, `ObservationsDiscarded`, the totals), the security reports among them (`SecurityEventsDropped`, `SecurityEventsDiscarded`: `OnNotificationsLost` and `OnAuthorization` for a notification, which wait apart, 64 at most, since v0.16.0), and `ShutdownAbandoned`. See [OBSERVABILITY.md](OBSERVABILITY.md#counters).
 
 - **`TokenURL`** is what clients are told, so it is the address as *they* see it, proxies and path prefixes included.
 - **Without `TokenHandler`**, `POST /auth/token` answers 501, for a VTN whose tokens come from elsewhere.
@@ -461,7 +462,7 @@ func (*Sender) Send(callbackURL, bearerToken string, body []byte)
 func (*Sender) SendConfirmed(callbackURL, bearerToken string, body []byte, done func(error))
 func (*Sender) SendFor(owner, callbackURL, bearerToken string, body []byte, done func(error))
 func (*Sender) Close(ctx) error
-func (*Sender) Stats() SenderStats   // Delivered, Failed, Dropped, AbandonedRequests(Running), RequestsNotMade, Observations..., AbandonedCallbacks(Total)
+func (*Sender) Stats() SenderStats   // Delivered, Failed, Dropped, AbandonedRequests(Running), RequestsNotMade, Observations..., SecurityEvents..., AbandonedCallbacks(Total)
 
 type SenderConfig struct {
 	HTTPClient    *http.Client   // default: no redirects, public addresses only
@@ -474,7 +475,7 @@ type SenderConfig struct {
 	Queue         int            // per webhook host, retries included, default 256; Queue x max(Workers, 2) in all
 	Workers       int            // requests on their way at once, one per host; default 8
 	Logger        *slog.Logger   // failed and dropped deliveries
-	ObservationQueue int         // Metrics callbacks and log entries that may wait; default 256
+	ObservationQueue int         // OnDelivered and log entries that may wait; default 256 (OnFailed, OnDropped: 64 apart)
 }
 ```
 
@@ -550,20 +551,20 @@ type TokenSource interface { Token(ctx context.Context) (string, error) }   // *
 func NewPublisher(PublisherConfig) (*Publisher, error)     // PublisherConfig{Broker, Queue, Logger, Metrics}
 func (*Publisher) Publish(topic string, body []byte)
 func (*Publisher) Close(ctx) error
-func (*Publisher) Stats() PublisherStats      // Published, Dropped, Discarded, LateAcks, Observations..., AbandonedCallbacks(Total), AbandonedDials(Total)
+func (*Publisher) Stats() PublisherStats      // Published, Dropped, Discarded, LateAcks, Observations..., SecurityEvents..., AbandonedCallbacks(Total), AbandonedDials(Total)
 
 func NewSubscriber(SubscriberConfig) (*Subscriber, error)  // SubscriberConfig{Broker, Topics, Notify, Queue, Logger, Metrics}
 func (*Subscriber) Ready(ctx) error
 func (*Subscriber) Sessions() int
 func (*Subscriber) Shutdown(ctx) error
 func (*Subscriber) Close() error              // Shutdown for at most 5 s
-func (*Subscriber) Stats() SubscriberStats    // Received, Delivered, Dropped, Discarded, LateAcks, Observations..., AbandonedCallbacks(Total), AbandonedDials(Total)
+func (*Subscriber) Stats() SubscriberStats    // Received, Delivered, Dropped, Discarded, LateAcks, Observations..., SecurityEvents..., AbandonedCallbacks(Total), AbandonedDials(Total)
 ```
 
 - **`Broker.URL`** is `mqtt://host` (port 1883) or `mqtts://host` (port 8883, TLS). `ClientID` has to be unique among the clients of a broker: two connections with one ID take each other's place.
 - **Neither constructor waits for the broker.** The connection is made in the background and made again when it is lost, with `Backoff` doubling up to a minute. `Subscriber.Ready` waits for the first subscription.
 - **`Publisher`**: `Publish` never blocks; notifications wait in a queue while the broker is away and are dropped, logged and given to `Metrics.OnDropped` when it is full. They reach the broker in order, at QoS 1; one that failed is sent again on the next connection before anything after it. A notification MQTT cannot carry (a topic with a wildcard or NUL, a topic or body too long) is dropped, logged and given to `Metrics.OnDropped` instead, and the connection is kept. `Close` waits for the queue to drain or its context to end, and for at most 30 seconds whatever its context; when the context or that bound ends, what is queued and a notification the broker has not acknowledged are given up and counted (`Discarded`), the Publisher stops, and `Close` waits, within its context, for the callbacks handed over before; those still waiting are discarded and one that runs is abandoned, and `Close` returns the context's error (one that matches `context.DeadlineExceeded` when its own bound ended the wait). Each connection attempt, the TLS handshake and the callbacks of `Broker.TLS` with it, runs on a goroutine of its own: one that has not returned within 30 seconds, or when the Publisher or Subscriber stops, is given up and counted (`AbandonedDials`); until it returns no other attempt is made, and a connection it makes then is closed. After the handshake no code of `Broker.TLS` runs on the goroutine that reads the connection: `Put` of a `ClientSessionCache`, called for a session ticket from the broker, runs on a goroutine of the Publisher's or Subscriber's own, one at a time and in order (at most 16 wait; past that they are dropped and counted, `TLSSessionsDropped`); `Time` is read until the end of the handshake, once more in `VerifyConnection`, and the time of a later session ticket follows from that reading; renegotiation is never accepted, and `Rand` is `crypto/rand`.
-- **Callbacks.** The Metrics and the Logger's entries of a `Publisher` and a `Subscriber` never run on a goroutine that publishes or reads the connection, nor on the caller of `Publish`: they are made on a goroutine of their own, one at a time and in order, after the event. At most 256 wait; past that they are dropped and counted (`ObservationsDropped`). `OnReceived` runs just before `Notify`, on its goroutine.
+- **Callbacks.** The Metrics and the Logger's entries of a `Publisher` and a `Subscriber` never run on a goroutine that publishes or reads the connection, nor on the caller of `Publish`: they are made on goroutines of their own, one at a time and in order on each, after the event. The security reports (`OnConnected`, `OnDisconnected`, `OnDropped`, `OnLateAck`) have a goroutine that never writes a log entry: at most 64 wait, past that they are dropped and counted (`SecurityEventsDropped`). `OnPublished` and the log entries have the other: at most 256 wait, past that they are dropped and counted. `ObservationsDropped` is the total. The order between the two goroutines is not kept (since v0.16.0). `OnReceived` runs just before `Notify`, on its goroutine.
 - **`Subscriber`**: `Notify` is called for one notification at a time, in the order the broker delivers them, on a goroutine that does not read the connection, and not after `Close` has returned. What arrives meanwhile waits in a queue (`Queue`, 256) and is acknowledged to the broker when it is queued; one that arrives while the queue is full is dropped, counted (`Dropped`), logged and given to `Metrics.OnDropped`. So a `Notify` that is slow does not stop the keep-alive, and the connection is kept. A message that is not a notification is logged and skipped. `Ready` also waits for the callbacks handed over before it, `OnConnected` among them. `Shutdown` disconnects, ends the context of `Notify`, discards and counts what was received and not yet handed to `Notify`, and waits for a `Notify` in progress and for the callbacks until its context ends, and for at most 30 seconds whatever its context; then it abandons what still runs (`AbandonedCallbacks`) and returns the context's error, or one that matches `context.DeadlineExceeded` when its own bound ended the wait. `Close` is `Shutdown` with 5 seconds, and returns `context.DeadlineExceeded` when it abandoned a callback.
 - **Late acknowledgements.** An acknowledgement from the broker that nothing waits for (the answer to a publish or a subscription that was given up on, which came after all, or one that answers nothing) is dropped and completes no other request. A `Metrics` that also implements `LateAckMetrics`, one method `OnLateAck()`, is told of each; `Metrics` itself is unchanged.
 - **What is missed.** Sessions are clean: what is published while a subscriber is disconnected is not delivered later. `Sessions` grows with every reconnect; a client that must not miss a change reads from the VTN when it does. A message may also arrive twice.
@@ -584,7 +585,7 @@ func (*Subscriber) Ready(ctx) error
 func (*Subscriber) Sessions() int
 func (*Subscriber) Shutdown(ctx) error
 func (*Subscriber) Close() error              // Shutdown for at most 5 s
-func (*Subscriber) Stats() Stats              // Received, Delivered, Dropped, Discarded, Observations..., AbandonedCallbacks(Total)
+func (*Subscriber) Stats() Stats              // Received, Delivered, Dropped, Discarded, Observations..., SecurityEvents..., AbandonedCallbacks(Total)
 
 // in package client:
 func (*VEN) NotificationStream(ctx) (*NotificationStream, error)   // likewise on *BL
@@ -595,7 +596,7 @@ func (*VEN) StreamStats() StreamStats                                // likewise
 ```
 
 - **`Dial`** is the `NotificationStream` method of a client: `websocket.SubscriberConfig{Dial: ven.NotificationStream, ...}`. The stream is opened with the client's HTTP client and token, at `notifiers/ws` under its base URL; a 401 is answered once with a fresh token, as for any call. The context given to `NotificationStream` bounds the opening, not the life of the stream. When the HTTP client's transport is an `*http.Transport` whose `TLSClientConfig` has a `ClientSessionCache`, `Renegotiation` or `Rand`, the stream is opened with a copy of the transport whose TLS configuration keeps its code off the goroutine that reads the stream, as for `Broker.TLS` of the MQTT subscriber: `Put` of a `ClientSessionCache` runs on a goroutine of the client's own (16 wait, then they are dropped and counted, `StreamStats`), `Time` is read until the end of the handshake, renegotiation is never accepted, and `Rand` is `crypto/rand`. Another `RoundTripper` is used as it is: the stream is read through it.
-- **`Subscriber`** keeps a stream open: it reconnects when the stream ends, with `Backoff` doubling up to a minute, and pings the VTN every `KeepAlive` (30 s), giving up a connection on which nothing is heard for two and a half times as long. `Notify` is called for one notification at a time, in the order the VTN sends them, on a goroutine that does not read the stream, and not after `Close` has returned. What arrives meanwhile waits in a queue (`Queue`, 256); one that arrives while it is full is dropped, counted (`Dropped`) and logged. The Metrics but `OnReceived`, and the Logger's entries, are made as for the MQTT subscriber, on a goroutine of their own. `Shutdown` and `Close` are those of the MQTT subscriber.
+- **`Subscriber`** keeps a stream open: it reconnects when the stream ends, with `Backoff` doubling up to a minute, and pings the VTN every `KeepAlive` (30 s), giving up a connection on which nothing is heard for two and a half times as long. `Notify` is called for one notification at a time, in the order the VTN sends them, on a goroutine that does not read the stream, and not after `Close` has returned. What arrives meanwhile waits in a queue (`Queue`, 256); one that arrives while it is full is dropped, counted (`Dropped`) and logged. The Metrics but `OnReceived`, and the Logger's entries, are made as for the MQTT subscriber: `OnConnected` and `OnDisconnected`, the security reports, on a goroutine of their own (64 wait, `SecurityEventsDropped`), the log entries on another (256). `Shutdown` and `Close` are those of the MQTT subscriber.
 - **What is missed.** A VTN keeps nothing for a client that is away, and disconnects one that reads too slowly. A `Subscriber` drops what does not fit in its queue while `Notify` is behind. `Sessions` grows with every reconnect; a client that must not miss a change searches when it does.
 - **What a client is sent** is what its subscriptions with `Mechanism: openadr.MechanismWebSocket` select, as it may see it: the same rules as for a webhook.
 - **`NotificationStream`** is the stream itself, for a program that wants to do the reconnecting. `Next` passes over messages that are not notifications it knows; an error from it ends the stream. A VTN without WebSockets refuses the opening with an `*openadr.Error`: 501 from this module's VTN, 404 from another.
@@ -876,6 +877,7 @@ type JWTConfig struct {
 | Webhook requests of one owner on their way | an eighth of the workers, at least one | `webhook.SenderConfig.Workers` |
 | Webhook notifications of one owner waiting | an eighth of `Queue` x max(`Workers`, 2), at least `Queue` | `webhook.SenderConfig.Queue` |
 | Metrics callbacks and log entries waiting | 256 per component; 64 log entries for the advertiser | `webhook.SenderConfig.ObservationQueue`; fixed elsewhere |
+| Security reports waiting (see [OBSERVABILITY.md](OBSERVABILITY.md#security-event-capacity)) | 64 per component, apart from the above | fixed |
 | Notifications waiting for a subscriber's `Notify` | 256 | `mqtt.SubscriberConfig.Queue`, `websocket.SubscriberConfig.Queue` |
 | A write's wait for another write of the same object | 5 s | `server.Config.WriteWait` |
 | Writes waiting for one object | 16 | fixed |
