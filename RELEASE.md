@@ -36,7 +36,7 @@ New, deterministic (`testing/synctest` and gates the test opens; none depends on
 - `notification/mqtt` (`seccapacity_test.go`): `TestPublisherOBSR03_OrdinarySaturationLeavesSecurityReports`, `TestOBSR03_SecurityFloodIsBoundedAndCounted` (publisher and subscriber), `TestPublisherOBSR03_SecurityReportFailureLoggedOnTheLogLane`, `TestPublisherOBSR03_CloseWithBothLanesBlocked`.
 - `notification/websocket` (`seccapacity_test.go`): `TestOBSR03_OrdinarySaturationLeavesSecurityReports`, `TestOBSR03_SecurityFloodIsBoundedAndCounted`, `TestOBSR03_SecurityReportFailureLoggedOnTheLogLane`, `TestOBSR03_ShutdownWithBothLanesBlocked`.
 - `internal/lane`: `TestReportingLane`.
-- Changed: `TestPublisherObservationsBounded` and the abandonment test of `notification/mqtt` wait for both lanes to end. `TestOutboxFollowsTheSubscription` (`server`) waits for the delivery to be removed, not only for the warning, which the outbox writes first: it failed about once in ten runs, also at v0.15.0's parent 89f3278.
+- Changed: `TestPublisherObservationsBounded` and the abandonment test of `notification/mqtt` wait for both lanes to end. `TestOutboxFollowsTheSubscription` (`server`) waits for the delivery to be removed, not only for the warning, which the outbox writes first: it failed about once in ten runs, also at v0.15.0's parent 89f3278. `TestBrokerTokensBlocked` (`notification/mqtt`, v0.15.0) waits for the connection attempt it gave up on to end, and its token source then fails: the attempt outlived the test and read `dialBroker` while the next test replaced it, a data race of the tests that `go test -race -count=3` found on Linux.
 
 ### Documentation
 
@@ -45,7 +45,8 @@ New, deterministic (`testing/synctest` and gates the test opens; none depends on
 
 ### Verification
 
-- `make check`, `make chaos`, `go test -race -count=3` on the changed packages, `otfabric-policy check .` (compliant at 1.11).
+- `make check` (coverage 96.4%), `make chaos`, `go test -race -count=3` on the changed packages, `otfabric-policy check .` (compliant at 1.11).
+- On Linux with Go 1.26, in a container, with the race detector: `internal/lane`, `server`, `client`, `e2e`, the three notification packages, and `notification/mqtt` three times at `-count=3`.
 
 ---
 

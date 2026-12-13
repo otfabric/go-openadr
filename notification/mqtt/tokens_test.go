@@ -111,9 +111,11 @@ func TestBrokerTokensBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer broker.Close()
+	// Released at the end, the source fails, so that the attempt given up
+	// on ends without dialing: it outlives the test otherwise, and reads
+	// dialBroker while the next test replaces it.
 	release := make(chan struct{})
-	defer close(release)
-	blocked := tokenFunc(func(context.Context) (string, error) { <-release; return "", nil })
+	blocked := tokenFunc(func(context.Context) (string, error) { <-release; return "", errors.New("released") })
 	pub, err := NewPublisher(PublisherConfig{Broker: Broker{URL: broker.URL(), Tokens: blocked}})
 	if err != nil {
 		t.Fatal(err)
@@ -130,6 +132,12 @@ func TestBrokerTokensBlocked(t *testing.T) {
 	}
 	if st := pub.Stats(); st.AbandonedDialsTotal != 1 {
 		t.Errorf("AbandonedDialsTotal = %d, want 1", st.AbandonedDialsTotal)
+	}
+	close(release)
+	for deadline := time.Now().Add(10 * time.Second); pub.Stats().AbandonedDials != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the attempt given up on did not end once its source returned")
+		}
 	}
 }
 
