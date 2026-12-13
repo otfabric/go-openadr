@@ -279,13 +279,26 @@ func (d *dialer) dial(stop <-chan struct{}, url string, o imqtt.Options, tokens 
 //
 // The callbacks never run on a goroutine that publishes or reads a
 // connection, nor on the caller's of Publish. OnReceived runs on the
-// goroutine that calls Notify, just before it. The others are handed to a
-// goroutine of their own, one at a time and in order, and nothing waits
-// for them: up to 256 may wait, and those that come while 256 do are not
-// made, and are counted (ObservationsDropped of Stats). So it is for the
-// entries of the Logger. A callback that blocks holds up the callbacks and
-// entries after it, and nothing else; it should still return soon.
-// Implementations must be safe for concurrent use.
+// goroutine that calls Notify, just before it. The others are handed to
+// one of two goroutines of their own, one at a time and in order on each,
+// and nothing waits for them:
+//
+//   - The security reports, OnConnected, OnDisconnected, OnDropped and
+//     LateAckMetrics.OnLateAck, on a goroutine that never calls the Logger:
+//     up to 64 may wait, and those that come while 64 do are not made, and
+//     are counted (SecurityEventsDropped of Stats).
+//   - OnPublished and the entries of the Logger: up to 256 may wait, and
+//     those that come while 256 do are not made, and are counted.
+//
+// So neither the entries of the Logger nor OnPublished take the places of
+// the security reports, nor does one that blocks hold them up
+// (otfabric/engineering OBS-R03). ObservationsDropped of Stats counts the
+// losses of both. A callback that blocks holds up the callbacks and
+// entries after it on its goroutine, and nothing else; it should still
+// return soon. The order of the callbacks on one goroutine is kept; the
+// order between the two is not: an OnPublished may come after the
+// OnDisconnected of a later connection, and may run while it does (since
+// v0.16.0). Implementations must be safe for concurrent use.
 //
 // A callback that does not return normally is logged at error level, as
 // "mqtt: callback did not return normally" with the fields callback,
@@ -329,20 +342,65 @@ type LateAckMetrics interface {
 	OnLateAck()
 }
 
-// observations is the most Metrics callbacks and log entries that wait.
-const observations = 256
+// observations is the most ordinary Metrics callbacks and log entries that
+// wait, securityObservations the most security reports.
+const (
+	observations         = 256
+	securityObservations = 64
+)
 
 // observer hands the Metrics callbacks and the entries of the Logger of a
-// Publisher or a Subscriber to a lane: the goroutines that publish and
-// read hand them over and go on.
+// Publisher or a Subscriber to two lanes: the goroutines that publish and
+// read hand them over and go on. lane takes OnPublished and the log
+// entries; security takes the security reports (see Metrics), and never
+// calls the Logger: the failure of a report is logged on lane.
 type observer struct {
-	lane *lane.Lane
-	log  guard.Logger
-	m    Metrics
+	lane, security *lane.Lane
+	log            guard.Logger
+	m              Metrics
 }
 
 func newObserver(log guard.Logger, m Metrics) *observer {
-	return &observer{lane: lane.New(observations, log), log: log, m: m}
+	o := &observer{lane: lane.New(observations, log), log: log, m: m}
+	o.security = lane.NewReporting(securityObservations, o.report)
+	return o
+}
+
+// securityMetric hands a security report of the Metrics over, when there
+// are Metrics. A failure of it is logged on the other lane, in the same
+// call, so that closing the report lane before the other covers it.
+func (o *observer) securityMetric(callback string, f func(Metrics)) {
+	if m := o.m; m != nil {
+		o.security.Post(callback, func() {
+			o.report(guard.Try(callback, func() { f(m) }))
+		})
+	}
+}
+
+// own reports whether the caller runs in a callback of either lane (see
+// lane.Own).
+func (o *observer) own() bool { return o.security.Own() || o.lane.Own() }
+
+// close closes the report lane and then the other, within ctx, and returns
+// the first error.
+func (o *observer) close(ctx context.Context) error {
+	err := o.security.Close(ctx)
+	if e := o.lane.Close(ctx); err == nil {
+		err = e
+	}
+	return err
+}
+
+// stats returns the lanes' counts: all of both together, and sec of the
+// security reports.
+func (o *observer) stats() (all, sec lane.Stats) {
+	l, s := o.lane.Stats(), o.security.Stats()
+	return lane.Stats{
+		Dropped:        l.Dropped + s.Dropped,
+		Discarded:      l.Discarded + s.Discarded,
+		Abandoned:      l.Abandoned + s.Abandoned,
+		AbandonedTotal: l.AbandonedTotal + s.AbandonedTotal,
+	}, s
 }
 
 // post hands f to the lane; dropped and counted when the lane is full. A
@@ -375,8 +433,15 @@ func (o *observer) report(fail *guard.Failure) {
 	}
 }
 
-// flush waits until what was handed over has been called, or ctx ends.
-func (o *observer) flush(ctx context.Context) error { return o.lane.Flush(ctx) }
+// flush waits until what was handed over has been called, or ctx ends:
+// the security reports first, then the other lane, which has the failures
+// of the reports by then.
+func (o *observer) flush(ctx context.Context) error {
+	if err := o.security.Flush(ctx); err != nil {
+		return err
+	}
+	return o.lane.Flush(ctx)
+}
 
 // lateAck is the OnLateAck of a connection: it counts, and hands the
 // OnLateAck of the Metrics over when they have one.
@@ -385,7 +450,7 @@ func (o *observer) lateAck(count *atomic.Uint64) func() {
 	return func() {
 		count.Add(1)
 		if late != nil {
-			o.post("Metrics.OnLateAck", late.OnLateAck)
+			o.securityMetric("Metrics.OnLateAck", func(Metrics) { late.OnLateAck() })
 		}
 	}
 }
@@ -419,15 +484,22 @@ type PublisherStats struct {
 	// LateAckMetrics).
 	LateAcks uint64
 	// ObservationsDropped counts the Metrics callbacks and log entries not
-	// made because 256 were waiting, or because the Publisher was closed.
+	// made because 256 (64 for the security reports) were waiting, or
+	// because the Publisher was closed.
 	ObservationsDropped uint64
 	// ObservationsDiscarded counts those given up when the context of
 	// Close ended.
 	ObservationsDiscarded uint64
-	// AbandonedCallbacks is 1 while a Metrics callback or an entry of the
-	// Logger that was in progress when Close stopped waiting has not
-	// returned, 0 otherwise; AbandonedCallbacksTotal counts every such
-	// callback, whether or not it has returned since.
+	// SecurityEventsDropped and SecurityEventsDiscarded count the security
+	// reports (OnConnected, OnDisconnected, OnDropped, OnLateAck; see
+	// Metrics) among ObservationsDropped and ObservationsDiscarded, which
+	// are the totals. Since v0.16.0.
+	SecurityEventsDropped, SecurityEventsDiscarded uint64
+	// AbandonedCallbacks is the number of Metrics callbacks and entries of
+	// the Logger that were in progress when Close stopped waiting and have
+	// not returned (at most 2: one on each goroutine of Metrics; see
+	// Metrics); AbandonedCallbacksTotal counts every such callback,
+	// whether or not it has returned since.
 	AbandonedCallbacks, AbandonedCallbacksTotal uint64
 	// AbandonedDials is 1 while a connection attempt that was given up has
 	// not returned, 0 otherwise; AbandonedDialsTotal counts every attempt
@@ -512,7 +584,7 @@ func (p *Publisher) Publish(topic string, body []byte) {
 	if !p.enqueue(message{topic: topic, body: body}) {
 		p.counts.dropped.Add(1)
 		p.obs.warn("mqtt: queue full, notification dropped", slog.String("topic", clip(topic)))
-		p.obs.metric("Metrics.OnDropped", Metrics.OnDropped)
+		p.obs.securityMetric("Metrics.OnDropped", Metrics.OnDropped)
 	}
 }
 
@@ -534,7 +606,7 @@ func (p *Publisher) enqueue(m message) bool {
 
 // Stats returns what the Publisher has done and not done so far.
 func (p *Publisher) Stats() PublisherStats {
-	o := p.obs.lane.Stats()
+	o, sec := p.obs.stats()
 	return PublisherStats{
 		Published:               p.counts.published.Load(),
 		Dropped:                 p.counts.dropped.Load(),
@@ -542,6 +614,8 @@ func (p *Publisher) Stats() PublisherStats {
 		LateAcks:                p.counts.lateAcks.Load(),
 		ObservationsDropped:     o.Dropped,
 		ObservationsDiscarded:   o.Discarded,
+		SecurityEventsDropped:   sec.Dropped,
+		SecurityEventsDiscarded: sec.Discarded,
 		AbandonedCallbacks:      o.Abandoned,
 		AbandonedCallbacksTotal: o.AbandonedTotal,
 		AbandonedDials:          uint64(p.dialer.abandoned.Load()),
@@ -579,7 +653,7 @@ func (p *Publisher) Close(ctx context.Context) error {
 		close(p.queue)
 	}
 	p.mu.Unlock()
-	if p.obs.lane.Own() {
+	if p.obs.own() {
 		go func() { _ = p.wait(ctx) }()
 		return nil
 	}
@@ -607,7 +681,7 @@ func (p *Publisher) wait(ctx context.Context) error {
 		})
 		<-p.done
 	}
-	if err := p.obs.lane.Close(ctx); err != nil {
+	if err := p.obs.close(ctx); err != nil {
 		return err
 	}
 	return ctx.Err()
@@ -672,7 +746,7 @@ func (p *Publisher) publishAll() {
 				if conn == nil {
 					return // closed while the broker was away
 				}
-				p.obs.metric("Metrics.OnConnected", Metrics.OnConnected)
+				p.obs.securityMetric("Metrics.OnConnected", Metrics.OnConnected)
 			}
 			ctx, cancel := context.WithTimeout(p.running.ctx, 30*time.Second)
 			err := conn.Publish(ctx, m.topic, m.body)
@@ -688,13 +762,13 @@ func (p *Publisher) publishAll() {
 				// up the queue for ever. The connection is not affected.
 				p.counts.dropped.Add(1)
 				p.obs.warn("mqtt: notification cannot be published, dropped", slog.String("topic", clip(m.topic)), slog.String("error", clip(err.Error())))
-				p.obs.metric("Metrics.OnDropped", Metrics.OnDropped)
+				p.obs.securityMetric("Metrics.OnDropped", Metrics.OnDropped)
 				break
 			}
 			if p.running.ctx.Err() != nil {
 				return // Close gave up on it; the connection is closed on the way out
 			}
-			p.obs.metric("Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
+			p.obs.securityMetric("Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
 			p.obs.warn("mqtt: publishing failed, reconnecting", slog.String("topic", clip(m.topic)), slog.Any("error", err))
 			_ = conn.Close()
 			conn = nil
@@ -777,15 +851,21 @@ type SubscriberStats struct {
 	// LateAckMetrics).
 	LateAcks uint64
 	// ObservationsDropped counts the Metrics callbacks and log entries not
-	// made because 256 were waiting, or because the Subscriber was closed.
+	// made because 256 (64 for the security reports) were waiting, or
+	// because the Subscriber was closed.
 	ObservationsDropped uint64
 	// ObservationsDiscarded counts those given up when Close ran out of
 	// time.
 	ObservationsDiscarded uint64
+	// SecurityEventsDropped and SecurityEventsDiscarded count the security
+	// reports (OnConnected, OnDisconnected, OnDropped, OnLateAck; see
+	// Metrics) among ObservationsDropped and ObservationsDiscarded, which
+	// are the totals. Since v0.16.0.
+	SecurityEventsDropped, SecurityEventsDiscarded uint64
 	// AbandonedCallbacks counts the calls of the application (Notify, a
 	// Metrics callback, an entry of the Logger) that were in progress when
 	// Close ran out of time and have not returned: at most one Notify and
-	// one other. AbandonedCallbacksTotal counts every such call, whether or
+	// one on each goroutine of Metrics. AbandonedCallbacksTotal counts every such call, whether or
 	// not it has returned since.
 	AbandonedCallbacks, AbandonedCallbacksTotal uint64
 	// AbandonedDials is 1 while a connection attempt that was given up has
@@ -913,7 +993,8 @@ func (s *Subscriber) Sessions() int {
 
 // Stats returns what the Subscriber has done and not done so far.
 func (s *Subscriber) Stats() SubscriberStats {
-	d, o := s.deliveries.Stats(), s.obs.lane.Stats()
+	d := s.deliveries.Stats()
+	o, sec := s.obs.stats()
 	return SubscriberStats{
 		Received:                s.received.Load(),
 		Delivered:               s.delivered.Load(),
@@ -922,6 +1003,8 @@ func (s *Subscriber) Stats() SubscriberStats {
 		LateAcks:                s.lateAcks.Load(),
 		ObservationsDropped:     o.Dropped,
 		ObservationsDiscarded:   o.Discarded,
+		SecurityEventsDropped:   sec.Dropped,
+		SecurityEventsDiscarded: sec.Discarded,
 		AbandonedCallbacks:      d.Abandoned + o.Abandoned,
 		AbandonedCallbacksTotal: d.AbandonedTotal + o.AbandonedTotal,
 		AbandonedDials:          uint64(s.dialer.abandoned.Load()),
@@ -978,7 +1061,7 @@ func (s *Subscriber) Shutdown(ctx context.Context) error {
 			err = ctx.Err()
 		}
 	}
-	if s.deliveries.Own() || s.obs.lane.Own() {
+	if s.deliveries.Own() || s.obs.own() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), closeBound)
 			defer cancel()
@@ -996,7 +1079,7 @@ func (s *Subscriber) Shutdown(ctx context.Context) error {
 // within ctx.
 func (s *Subscriber) closeLanes(ctx context.Context) error {
 	err := s.deliveries.Close(ctx)
-	if e := s.obs.lane.Close(ctx); err == nil {
+	if e := s.obs.close(ctx); err == nil {
 		err = e
 	}
 	return err
@@ -1025,7 +1108,7 @@ func (s *Subscriber) receive(topic string, n openadr.Notification) {
 	}
 	s.dropped.Add(1)
 	s.obs.warn("mqtt: notification queue full, notification dropped", slog.String("topic", clip(topic)))
-	s.obs.metric("Metrics.OnDropped", Metrics.OnDropped)
+	s.obs.securityMetric("Metrics.OnDropped", Metrics.OnDropped)
 }
 
 // deliver hands n to OnReceived and Notify, on the goroutine of
@@ -1099,7 +1182,7 @@ func (s *Subscriber) loop() {
 // session runs a subscribed connection until it is lost or the subscriber
 // stops, and returns how long it lasted.
 func (s *Subscriber) session(conn *imqtt.Conn) time.Duration {
-	s.obs.metric("Metrics.OnConnected", Metrics.OnConnected)
+	s.obs.securityMetric("Metrics.OnConnected", Metrics.OnConnected)
 	s.mu.Lock()
 	s.sessions++
 	close(s.connected)
@@ -1109,7 +1192,7 @@ func (s *Subscriber) session(conn *imqtt.Conn) time.Duration {
 	select {
 	case <-conn.Done():
 		err := conn.Err()
-		s.obs.metric("Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
+		s.obs.securityMetric("Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
 		s.obs.warn("mqtt: connection to the broker lost", slog.Any("error", err))
 	case <-s.stop:
 		// The pause that follows sees stop and ends the run.

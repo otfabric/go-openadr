@@ -21,8 +21,13 @@ func HandedOver(s *Server) bool {
 }
 
 // FlushObservations waits until what s has posted to its observations
-// (metrics, OnNotification, log entries) has been called.
-func FlushObservations(s *Server, ctx context.Context) error { return s.observations.Flush(ctx) }
+// (OnNotificationsLost, OnNotification, log entries) has been called.
+func FlushObservations(s *Server, ctx context.Context) error {
+	if err := s.securityReports.Flush(ctx); err != nil {
+		return err
+	}
+	return s.observations.Flush(ctx)
+}
 
 // SetHandoffQueue sets the most batches of hand-offs waiting in all, for
 // every Server, until the returned function is called.

@@ -143,6 +143,14 @@ func boundedCall[T any](s *Server, g *gate, owner string, ctx context.Context, c
 // does not return costs one goroutine, and is not replaced. The caller
 // counts it.
 func within[T any](s *Server, g *gate, owner string, ctx context.Context, callback string, f func() T) (v T, fail *guard.Failure, ok, refused bool) {
+	return withinThen(s, g, owner, ctx, callback, f, nil)
+}
+
+// withinThen is within, and calls late, when it is not nil, once a call
+// that was given up on has ended (returned, panicked or ended its
+// goroutine): on the goroutine of the call after it has left its place in
+// g, or on the caller's when the call ended as the caller gave up on it.
+func withinThen[T any](s *Server, g *gate, owner string, ctx context.Context, callback string, f func() T, late func()) (v T, fail *guard.Failure, ok, refused bool) {
 	if decide.Over(ctx) || !g.admit(owner) {
 		s.stats.refused.Add(1)
 		return v, nil, false, true
@@ -154,12 +162,20 @@ func within[T any](s *Server, g *gate, owner string, ctx context.Context, callba
 			if !state.CompareAndSwap(0, 1) {
 				// It was abandoned: the next call may be made.
 				g.returned(owner)
+				if late != nil {
+					late()
+				}
 			}
 		}()
 		return f()
 	})
-	if fail == nil && !ok && state.CompareAndSwap(0, 2) {
-		g.abandoned(owner)
+	if fail == nil && !ok {
+		if state.CompareAndSwap(0, 2) {
+			g.abandoned(owner)
+		} else if late != nil {
+			// It ended as the wait did, and is given up on all the same.
+			late()
+		}
 	}
 	return v, fail, ok, false
 }

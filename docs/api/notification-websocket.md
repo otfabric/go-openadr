@@ -33,7 +33,7 @@ type Metrics interface {
 }
 ```
 
-Metrics receives a callback for what a Subscriber does. The callbacks never run on the goroutine that reads the connection. OnReceived runs on the goroutine that calls Notify, just before it. The others are handed to a goroutine of their own, one at a time and in order, and nothing waits for them: up to 256 may wait, and those that come while 256 do are not made, and are counted (ObservationsDropped of Stats). So it is for the entries of the Logger. A callback that blocks holds up the callbacks and entries after it, and nothing else; it should still return soon. A callback that does not return normally is logged as Notify is, and the Subscriber goes on as if it had returned. So is the handler of the Logger, which loses that entry.
+Metrics receives a callback for what a Subscriber does. The callbacks never run on the goroutine that reads the connection. OnReceived runs on the goroutine that calls Notify, just before it. OnConnected and OnDisconnected, the security reports, are handed to a goroutine of their own that never calls the Logger, one at a time and in order, and nothing waits for them: up to 64 may wait, and those that come while 64 do are not made, and are counted (SecurityEventsDropped of Stats). The entries of the Logger go to another goroutine, on which up to 256 may wait, and past that they are dropped and counted (ObservationsDropped of Stats, which counts the reports too). So log entries, such as one for each notification dropped, never take the places of the security reports, nor does one that blocks hold them up (otfabric/engineering OBS-R03); the order between a report and a log entry is not kept, and the handler of the Logger may run while a report does (since v0.16.0). A callback that blocks holds up the callbacks after it, and nothing else; it should still return soon. A callback that does not return normally is logged as Notify is, and the Subscriber goes on as if it had returned. So is the handler of the Logger, which loses that entry.
 
 ### type Stats
 
@@ -55,10 +55,16 @@ type Stats struct {
 	// ObservationsDiscarded counts those given up when Close ran out of
 	// time.
 	ObservationsDiscarded uint64
+	// SecurityEventsDropped counts the security reports (OnConnected,
+	// OnDisconnected) not made because 64 were waiting, or because the
+	// Subscriber was closed; SecurityEventsDiscarded those given up when
+	// Close ran out of time. ObservationsDropped and ObservationsDiscarded
+	// count them too: they are the totals. Since v0.16.0.
+	SecurityEventsDropped, SecurityEventsDiscarded uint64
 	// AbandonedCallbacks counts the calls of the application (Notify, a
 	// Metrics callback, an entry of the Logger) that were in progress when
-	// Close ran out of time and have not returned: at most one Notify and
-	// one other. AbandonedCallbacksTotal counts every such call, whether or
+	// Close ran out of time and have not returned: at most one Notify, one
+	// security report and one other. AbandonedCallbacksTotal counts every such call, whether or
 	// not it has returned since.
 	AbandonedCallbacks, AbandonedCallbacksTotal uint64
 }
@@ -75,8 +81,9 @@ type Subscriber struct {
 
 	// closed while connected
 
-	// deliveries calls Notify, one notification at a time; obs the other
-	// callbacks and the Logger's entries.
+	// deliveries calls Notify, one notification at a time; reports the
+	// security reports of the Metrics, and never the Logger; obs the
+	// Logger's entries.
 
 	// dialing is set while run calls Dial: a Shutdown called from the
 	// application's code meanwhile does not wait for run.

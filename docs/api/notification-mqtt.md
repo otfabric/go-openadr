@@ -110,7 +110,12 @@ type Metrics interface {
 
 Metrics receives a callback for what a Publisher or a Subscriber does. A Publisher calls OnPublished and OnDropped, a Subscriber OnReceived and OnDropped, and both the two about the connection.
 
-The callbacks never run on a goroutine that publishes or reads a connection, nor on the caller's of Publish. OnReceived runs on the goroutine that calls Notify, just before it. The others are handed to a goroutine of their own, one at a time and in order, and nothing waits for them: up to 256 may wait, and those that come while 256 do are not made, and are counted (ObservationsDropped of Stats). So it is for the entries of the Logger. A callback that blocks holds up the callbacks and entries after it, and nothing else; it should still return soon. Implementations must be safe for concurrent use.
+The callbacks never run on a goroutine that publishes or reads a connection, nor on the caller's of Publish. OnReceived runs on the goroutine that calls Notify, just before it. The others are handed to one of two goroutines of their own, one at a time and in order on each, and nothing waits for them:
+
+  - The security reports, OnConnected, OnDisconnected, OnDropped and LateAckMetrics.OnLateAck, on a goroutine that never calls the Logger: up to 64 may wait, and those that come while 64 do are not made, and are counted (SecurityEventsDropped of Stats).
+  - OnPublished and the entries of the Logger: up to 256 may wait, and those that come while 256 do are not made, and are counted.
+
+So neither the entries of the Logger nor OnPublished take the places of the security reports, nor does one that blocks hold them up (otfabric/engineering OBS-R03). ObservationsDropped of Stats counts the losses of both. A callback that blocks holds up the callbacks and entries after it on its goroutine, and nothing else; it should still return soon. The order of the callbacks on one goroutine is kept; the order between the two is not: an OnPublished may come after the OnDisconnected of a later connection, and may run while it does (since v0.16.0). Implementations must be safe for concurrent use.
 
 A callback that does not return normally is logged at error level, as "mqtt: callback did not return normally" with the fields callback, value and stack, and the Publisher or Subscriber goes on as if it had returned. So is the handler of the Logger, which loses that entry.
 
@@ -207,15 +212,22 @@ type PublisherStats struct {
 	// LateAckMetrics).
 	LateAcks uint64
 	// ObservationsDropped counts the Metrics callbacks and log entries not
-	// made because 256 were waiting, or because the Publisher was closed.
+	// made because 256 (64 for the security reports) were waiting, or
+	// because the Publisher was closed.
 	ObservationsDropped uint64
 	// ObservationsDiscarded counts those given up when the context of
 	// Close ended.
 	ObservationsDiscarded uint64
-	// AbandonedCallbacks is 1 while a Metrics callback or an entry of the
-	// Logger that was in progress when Close stopped waiting has not
-	// returned, 0 otherwise; AbandonedCallbacksTotal counts every such
-	// callback, whether or not it has returned since.
+	// SecurityEventsDropped and SecurityEventsDiscarded count the security
+	// reports (OnConnected, OnDisconnected, OnDropped, OnLateAck; see
+	// Metrics) among ObservationsDropped and ObservationsDiscarded, which
+	// are the totals. Since v0.16.0.
+	SecurityEventsDropped, SecurityEventsDiscarded uint64
+	// AbandonedCallbacks is the number of Metrics callbacks and entries of
+	// the Logger that were in progress when Close stopped waiting and have
+	// not returned (at most 2: one on each goroutine of Metrics; see
+	// Metrics); AbandonedCallbacksTotal counts every such callback,
+	// whether or not it has returned since.
 	AbandonedCallbacks, AbandonedCallbacksTotal uint64
 	// AbandonedDials is 1 while a connection attempt that was given up has
 	// not returned, 0 otherwise; AbandonedDialsTotal counts every attempt
@@ -355,15 +367,21 @@ type SubscriberStats struct {
 	// LateAckMetrics).
 	LateAcks uint64
 	// ObservationsDropped counts the Metrics callbacks and log entries not
-	// made because 256 were waiting, or because the Subscriber was closed.
+	// made because 256 (64 for the security reports) were waiting, or
+	// because the Subscriber was closed.
 	ObservationsDropped uint64
 	// ObservationsDiscarded counts those given up when Close ran out of
 	// time.
 	ObservationsDiscarded uint64
+	// SecurityEventsDropped and SecurityEventsDiscarded count the security
+	// reports (OnConnected, OnDisconnected, OnDropped, OnLateAck; see
+	// Metrics) among ObservationsDropped and ObservationsDiscarded, which
+	// are the totals. Since v0.16.0.
+	SecurityEventsDropped, SecurityEventsDiscarded uint64
 	// AbandonedCallbacks counts the calls of the application (Notify, a
 	// Metrics callback, an entry of the Logger) that were in progress when
 	// Close ran out of time and have not returned: at most one Notify and
-	// one other. AbandonedCallbacksTotal counts every such call, whether or
+	// one on each goroutine of Metrics. AbandonedCallbacksTotal counts every such call, whether or
 	// not it has returned since.
 	AbandonedCallbacks, AbandonedCallbacksTotal uint64
 	// AbandonedDials is 1 while a connection attempt that was given up has

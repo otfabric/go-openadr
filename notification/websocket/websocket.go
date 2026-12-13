@@ -66,15 +66,22 @@ type SubscriberConfig struct {
 
 // Metrics receives a callback for what a Subscriber does. The callbacks
 // never run on the goroutine that reads the connection. OnReceived runs
-// on the goroutine that calls Notify, just before it. The others are
-// handed to a goroutine of their own, one at a time and in order, and
-// nothing waits for them: up to 256 may wait, and those that come while
-// 256 do are not made, and are counted (ObservationsDropped of Stats). So
-// it is for the entries of the Logger. A callback that blocks holds up the
-// callbacks and entries after it, and nothing else; it should still return
-// soon. A callback that does not return normally is logged as Notify is,
-// and the Subscriber goes on as if it had returned. So is the handler of
-// the Logger, which loses that entry.
+// on the goroutine that calls Notify, just before it. OnConnected and
+// OnDisconnected, the security reports, are handed to a goroutine of their
+// own that never calls the Logger, one at a time and in order, and nothing
+// waits for them: up to 64 may wait, and those that come while 64 do are
+// not made, and are counted (SecurityEventsDropped of Stats). The entries
+// of the Logger go to another goroutine, on which up to 256 may wait, and
+// past that they are dropped and counted (ObservationsDropped of Stats,
+// which counts the reports too). So log entries, such as one for each
+// notification dropped, never take the places of the security reports,
+// nor does one that blocks hold them up (otfabric/engineering OBS-R03);
+// the order between a report and a log entry is not kept, and the handler
+// of the Logger may run while a report does (since v0.16.0).
+// A callback that blocks holds up the callbacks after it, and nothing
+// else; it should still return soon. A callback that does not return
+// normally is logged as Notify is, and the Subscriber goes on as if it had
+// returned. So is the handler of the Logger, which loses that entry.
 type Metrics interface {
 	// OnConnected is called when the WebSocket is open; Ready waits for
 	// it.
@@ -106,16 +113,26 @@ type Stats struct {
 	// ObservationsDiscarded counts those given up when Close ran out of
 	// time.
 	ObservationsDiscarded uint64
+	// SecurityEventsDropped counts the security reports (OnConnected,
+	// OnDisconnected) not made because 64 were waiting, or because the
+	// Subscriber was closed; SecurityEventsDiscarded those given up when
+	// Close ran out of time. ObservationsDropped and ObservationsDiscarded
+	// count them too: they are the totals. Since v0.16.0.
+	SecurityEventsDropped, SecurityEventsDiscarded uint64
 	// AbandonedCallbacks counts the calls of the application (Notify, a
 	// Metrics callback, an entry of the Logger) that were in progress when
-	// Close ran out of time and have not returned: at most one Notify and
-	// one other. AbandonedCallbacksTotal counts every such call, whether or
+	// Close ran out of time and have not returned: at most one Notify, one
+	// security report and one other. AbandonedCallbacksTotal counts every such call, whether or
 	// not it has returned since.
 	AbandonedCallbacks, AbandonedCallbacksTotal uint64
 }
 
-// observations is the most Metrics callbacks and log entries that wait.
-const observations = 256
+// observations is the most log entries that wait, securityObservations the
+// most security reports (OnConnected, OnDisconnected).
+const (
+	observations         = 256
+	securityObservations = 64
+)
 
 // closeBound is how long Close waits.
 const closeBound = 5 * time.Second
@@ -144,9 +161,10 @@ type Subscriber struct {
 	sessions  int
 	stream    *client.NotificationStream
 
-	// deliveries calls Notify, one notification at a time; obs the other
-	// callbacks and the Logger's entries.
-	deliveries, obs *lane.Lane
+	// deliveries calls Notify, one notification at a time; reports the
+	// security reports of the Metrics, and never the Logger; obs the
+	// Logger's entries.
+	deliveries, reports, obs *lane.Lane
 	// dialing is set while run calls Dial: a Shutdown called from the
 	// application's code meanwhile does not wait for run.
 	dialing atomic.Bool
@@ -176,6 +194,7 @@ func NewSubscriber(cfg SubscriberConfig) (*Subscriber, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Subscriber{cfg: cfg, log: log, stop: make(chan struct{}), done: make(chan struct{}), connected: make(chan struct{}),
 		ctx: ctx, cancel: cancel, deliveries: lane.New(cfg.Queue, log), obs: lane.New(observations, log)}
+	s.reports = lane.NewReporting(securityObservations, s.report)
 	go s.run()
 	return s, nil
 }
@@ -187,6 +206,9 @@ func NewSubscriber(cfg SubscriberConfig) (*Subscriber, error) {
 // in the metrics.
 func (s *Subscriber) Ready(ctx context.Context) error {
 	if err := s.ready(ctx); err != nil {
+		return err
+	}
+	if err := s.reports.Flush(ctx); err != nil {
 		return err
 	}
 	return s.obs.Flush(ctx)
@@ -223,16 +245,18 @@ func (s *Subscriber) Sessions() int {
 
 // Stats returns what the Subscriber has done and not done so far.
 func (s *Subscriber) Stats() Stats {
-	d, o := s.deliveries.Stats(), s.obs.Stats()
+	d, r, o := s.deliveries.Stats(), s.reports.Stats(), s.obs.Stats()
 	return Stats{
 		Received:                s.received.Load(),
 		Delivered:               s.delivered.Load(),
 		Dropped:                 s.dropped.Load(),
 		Discarded:               s.discarded.Load() + d.Discarded,
-		ObservationsDropped:     o.Dropped,
-		ObservationsDiscarded:   o.Discarded,
-		AbandonedCallbacks:      d.Abandoned + o.Abandoned,
-		AbandonedCallbacksTotal: d.AbandonedTotal + o.AbandonedTotal,
+		ObservationsDropped:     o.Dropped + r.Dropped,
+		ObservationsDiscarded:   o.Discarded + r.Discarded,
+		SecurityEventsDropped:   r.Dropped,
+		SecurityEventsDiscarded: r.Discarded,
+		AbandonedCallbacks:      d.Abandoned + r.Abandoned + o.Abandoned,
+		AbandonedCallbacksTotal: d.AbandonedTotal + r.AbandonedTotal + o.AbandonedTotal,
 	}
 }
 
@@ -302,7 +326,7 @@ func (s *Subscriber) Shutdown(ctx context.Context) error {
 			err = ctx.Err()
 		}
 	}
-	if inside && (s.deliveries.Own() || s.obs.Own()) {
+	if inside && (s.deliveries.Own() || s.reports.Own() || s.obs.Own()) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), closeBound)
 			defer cancel()
@@ -316,12 +340,15 @@ func (s *Subscriber) Shutdown(ctx context.Context) error {
 	return err
 }
 
-// closeLanes closes the lane of Notify and that of the other callbacks
+// closeLanes closes the lane of Notify, that of the security reports and
+// that of the log entries, in that order (each may log on the last),
 // within ctx.
 func (s *Subscriber) closeLanes(ctx context.Context) error {
 	err := s.deliveries.Close(ctx)
-	if e := s.obs.Close(ctx); err == nil {
-		err = e
+	for _, l := range []*lane.Lane{s.reports, s.obs} {
+		if e := l.Close(ctx); err == nil {
+			err = e
+		}
 	}
 	return err
 }
@@ -392,10 +419,23 @@ func (s *Subscriber) warn(msg string, err error) {
 	}
 }
 
-// metric hands a callback of the Metrics over, when there are any.
-func (s *Subscriber) metric(callback string, f func(Metrics)) {
+// report hands the report of a call that did not return normally to the
+// lane of the log entries, when there is a Logger.
+func (s *Subscriber) report(fail *guard.Failure) {
+	if fail != nil && s.log.Active() {
+		s.post("Logger", func() { s.log.Report(fail) })
+	}
+}
+
+// securityMetric hands a security report of the Metrics (OnConnected,
+// OnDisconnected) to its lane, when there are Metrics. A failure of it is
+// handed to the lane of the log entries in the same call, so that closing
+// the report lane before that one covers it.
+func (s *Subscriber) securityMetric(callback string, f func(Metrics)) {
 	if m := s.cfg.Metrics; m != nil {
-		s.post(callback, func() { f(m) })
+		s.reports.Post(callback, func() {
+			s.report(guard.Try(callback, func() { f(m) }))
+		})
 	}
 }
 
@@ -470,7 +510,7 @@ func (s *Subscriber) loop() {
 		s.stream = stream
 		s.mu.Unlock()
 		// Handed over before Ready returns, which waits for it.
-		s.metric("Metrics.OnConnected", Metrics.OnConnected)
+		s.securityMetric("Metrics.OnConnected", Metrics.OnConnected)
 		s.mu.Lock()
 		s.sessions++
 		close(s.connected)
@@ -482,7 +522,7 @@ func (s *Subscriber) loop() {
 				if !s.stopped() {
 					s.warn("websocket: connection to the VTN lost", err)
 				}
-				s.metric("Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
+				s.securityMetric("Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
 				break
 			}
 			s.receive(n)

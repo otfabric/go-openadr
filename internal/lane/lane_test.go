@@ -6,6 +6,7 @@ import (
 	"context"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -273,5 +274,36 @@ func TestPostPastHalfTheQueue(t *testing.T) {
 	defer mu.Unlock()
 	if !slices.Equal(got, []int{0, 1, 2, 3, 4, 5, 6, 7, 8}) {
 		t.Errorf("calls ran as %v", got)
+	}
+}
+
+// A lane made by NewReporting never calls a Logger: the failure of a call
+// that panics or calls runtime.Goexit is handed to its function before the
+// call is accounted for, and the calls after it run.
+func TestReportingLane(t *testing.T) {
+	var mu sync.Mutex
+	var failed []string
+	l := lane.NewReporting(8, func(f *guard.Failure) {
+		mu.Lock()
+		failed = append(failed, f.Error())
+		mu.Unlock()
+	})
+	ran := 0
+	l.Post("Metrics.OnPanic", guardtest.Stop)
+	l.Post("after", func() { mu.Lock(); ran++; mu.Unlock() })
+	l.Post("Metrics.OnGoexit", runtime.Goexit)
+	l.Post("after", func() { mu.Lock(); ran++; mu.Unlock() })
+	if err := l.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if ran != 2 || len(failed) != 2 {
+		t.Fatalf("%d calls after the failures ran, %d failures handed over (%v): want 2 and 2", ran, len(failed), failed)
+	}
+	for i, name := range []string{"Metrics.OnPanic", "Metrics.OnGoexit"} {
+		if !strings.Contains(failed[i], name) {
+			t.Errorf("failure %d is %q, want one of %s", i, failed[i], name)
+		}
 	}
 }

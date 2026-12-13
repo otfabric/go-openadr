@@ -275,10 +275,19 @@ type Config struct {
 	// refuse them: see Authorizer. Nil asks nothing.
 	Authorizer Authorizer
 	// OnAuthorization receives every decision of the Authorizer; see
-	// AuthorizationDecision. It runs on a goroutine of its own while the
-	// goroutine that asked waits for it, and must return at once. One that
-	// does not return normally is logged and changes nothing. It needs an
-	// Authorizer: New fails without one.
+	// AuthorizationDecision. For a decision about a request it runs on a
+	// goroutine of its own while the request's goroutine waits for it, and
+	// must return at once. A decision about a notification is a security
+	// report: it is handed over once the decision has been had, outside
+	// its bound, to the VTN's goroutine of security reports
+	// (NotificationLossMetrics), on which nothing waits; up to 64 reports
+	// wait there, and past that they are dropped and counted
+	// (ServerStats.SecurityEventsDropped). One that blocks holds up the
+	// reports after it, and neither the notification nor the write (since
+	// v0.16.0; up to v0.15.x it ran within the bound of the decision, and
+	// one that blocked refused the notification). One that does not return
+	// normally is logged and changes nothing. It needs an Authorizer: New
+	// fails without one.
 	OnAuthorization func(AuthorizationDecision)
 	// OnRequestDone receives what became of every request, once it has
 	// been answered or has ended without an answer; see RequestReport. It
@@ -549,7 +558,7 @@ type NotificationLossMetrics interface {
 }
 ```
 
-NotificationLossMetrics is an optional extension of Metrics. Its callback runs on a goroutine of the VTN's own, with the other callbacks of the hand-offs (see NotificationMetrics).
+NotificationLossMetrics is an optional extension of Metrics. Its callback is a security report: it runs on a goroutine of the VTN's own that never calls the Logger, one call at a time, with the decisions about notifications that Config.OnAuthorization receives, and never while a hand-off or a response waits for it. At most 64 reports wait; past that they are dropped and counted (ServerStats.SecurityEventsDropped). The log entries and the NotificationMetrics callbacks wait apart and never take their places, nor does one that blocks hold them up (otfabric/engineering OBS-R03); the order between the two goroutines is not kept, and OnNotificationsLost may run while OnNotification does. Since v0.16.0: up to v0.15.x it ran with the NotificationMetrics callbacks and the log entries, one at a time.
 
 ### type NotificationMetrics
 
@@ -711,7 +720,12 @@ type Server struct {
 	// ctx ends when Shutdown starts: the store calls of the VTN's own
 	// goroutines are made with it.
 
-	// observations writes the log entries of the VTN's own goroutines.
+	// observations writes the log entries of the VTN's own goroutines and
+	// makes the NotificationMetrics callbacks; securityReports makes the
+	// security reports (NotificationLossMetrics, OnAuthorization for a
+	// notification), with capacity of its own, and never calls the
+	// Logger: the failure of a report is logged on observations
+	// (otfabric/engineering OBS-R03).
 
 	// lossMetrics is told of notifications dropped before a hand-off.
 
@@ -849,12 +863,23 @@ type ServerStats struct {
 	// waiting when Shutdown had let the VTN hand over what waited for as
 	// long as it does.
 	NotificationsDropped, HandoffsDiscarded uint64
-	// ObservationsDropped counts log entries of the VTN's own goroutines
-	// (the outbox) that were dropped because 256 were waiting for the
-	// Logger; ObservationsDiscarded those still waiting when Shutdown ran
-	// out of time.
+	// ObservationsDropped counts the log entries of the VTN's own
+	// goroutines (the hand-offs and the outbox) and the NotificationMetrics
+	// callbacks that were dropped because 256 were waiting, and the
+	// security reports counted in SecurityEventsDropped;
+	// ObservationsDiscarded those still waiting when Shutdown ran out of
+	// time, SecurityEventsDiscarded included. They are the totals.
 	ObservationsDropped   uint64
 	ObservationsDiscarded uint64
+	// SecurityEventsDropped counts the security reports
+	// (NotificationLossMetrics.OnNotificationsLost, and Config.OnAuthorization
+	// for a decision about a notification) dropped because 64 were
+	// waiting. They wait apart from the log entries and the ordinary
+	// metrics, which never take their places (otfabric/engineering
+	// OBS-R03); SecurityEventsDiscarded counts those still waiting when
+	// Shutdown ran out of time. Since v0.16.0.
+	SecurityEventsDropped   uint64
+	SecurityEventsDiscarded uint64
 	// ShutdownAbandoned counts what a Shutdown (or Close) stopped waiting
 	// for when its context or its own bound ended: the goroutine of the outbox, the
 	// hand-offs being made, each WebSocket still being served, and a log
