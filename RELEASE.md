@@ -1,10 +1,13 @@
 # go-openadr Releases
 
-## Unreleased
+## v0.15.0
+
+**Date:** 2026-12-13
+**Previous release:** v0.14.0
 
 A VEN or a Business Logic client logs in to a VTN's MQTT broker with its OAuth2 token, as OpenADR 3.1.0 has it for the authentication method `OAUTH2_BEARER_TOKEN`: the clients give the token they send the VTN, and the MQTT publisher and subscriber ask for it before every connection attempt.
 
-Who notices: a program that subscribes to a VTN's MQTT notifications with a bearer token, which had no way to get the client's token, and gave a static password that stopped working when the token expired.
+Who notices: a program that subscribes to a VTN's MQTT notifications with a bearer token, which had no way to get the client's token, and gave a static password that stopped working when the token expired. Nothing changes for a `Broker` without `Tokens`. Contributed by @MatthewReed303 (#36).
 
 ### Added
 

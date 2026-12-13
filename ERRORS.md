@@ -358,8 +358,9 @@ and the request that caused the notification is not affected. The same
 holds for MQTT: the `mqtt.Publisher` logs a broker it cannot reach and a
 notification it drops, and `mqtt.NewPublisher` and `mqtt.NewSubscriber`
 return an error only for a configuration that cannot work, such as a URL
-that is not `mqtt://` or `mqtts://`. A broker that refuses the login is
-logged and tried again, not returned.
+that is not `mqtt://` or `mqtts://`. A broker that refuses the login, and a
+`Broker.Tokens` that gives no token, are logged and tried again, not
+returned.
 
 A caller that wants to know what became of a webhook notification uses
 `webhook.Sender.SendConfirmed`: its `done` is called with nil when the

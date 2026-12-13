@@ -72,9 +72,9 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   VTN and of the MQTT and WebSocket `Subscriber`s, wait at most 30 seconds
   whatever their context, a bound that cannot be configured; past it they
   give up and count what they left, as when their context ends.
-- A connection attempt of `mqtt.Publisher` or `mqtt.Subscriber` (TCP, the
-  TLS handshake with the callbacks of `Broker.TLS`, CONNECT) runs on a
-  goroutine of its own. One that has not returned within 30 seconds, or
+- A connection attempt of `mqtt.Publisher` or `mqtt.Subscriber` (the token
+  of `Broker.Tokens`, TCP, the TLS handshake with the callbacks of
+  `Broker.TLS`, CONNECT) runs on a goroutine of its own. One that has not returned within 30 seconds, or
   when the Publisher or Subscriber stops, is given up and counted
   (`AbandonedDials`); it keeps its goroutine until it returns, no other
   attempt is made meanwhile (the queue of a Publisher fills, then drops
