@@ -20,15 +20,15 @@ import (
 	"time"
 )
 
-// The reference images of otfabric/openadr-interop v0.8.7, by multi-arch
+// The reference images of otfabric/openadr-interop v0.8.8, by multi-arch
 // index digest. Keep in step with the Makefile and .github/workflows/interop.yml.
 var defaultImages = map[string]string{
-	"openleadr": "ghcr.io/otfabric/openadr-interop-openleadr@sha256:b11f25bf2bf6990199e674723a92dbab0fdc992d212b9e2638fc5a4cb57841c1",
-	"elaadnl":   "ghcr.io/otfabric/openadr-interop-elaadnl@sha256:9d9725d4e476d7641afc7b6d027d52c0dbf03f66c47e64b8a24671cedc99ed73",
+	"openleadr": "ghcr.io/otfabric/openadr-interop-openleadr@sha256:b57fecc00a90e4e66dead9c00e975791ad476190ff3d5fd6ed5662ccc8f62052",
+	"elaadnl":   "ghcr.io/otfabric/openadr-interop-elaadnl@sha256:23c54501172fae27e9e6be87c6efd32c36347a9c76e340df482177716e25e430",
 	// OpenLEADR v0.1.4, a VTN of OpenADR 3.0.1.
-	"openleadr301": "ghcr.io/otfabric/openadr-interop-openleadr301@sha256:665caa98eae756a61cd58b474b2037cfd9ddb4f061d5fc416d207451f60face5",
+	"openleadr301": "ghcr.io/otfabric/openadr-interop-openleadr301@sha256:06625f10c0081044c7008bd24dc5ae3f6066fdeb89835a08cea7241707f8c8f1",
 	// cB-Sigma openadr v0.2.1 (Go), a VTN and a client of both roles.
-	"cbsigma": "ghcr.io/otfabric/openadr-interop-cbsigma@sha256:3555d14ecc1e64048394e95218e777464d8bc72ac3eca8466ba6fe7676ef1123",
+	"cbsigma": "ghcr.io/otfabric/openadr-interop-cbsigma@sha256:f5b967289f4cffffcf54a3b5d1df2143979bc0bea2fe8de9e462a88d5f282796",
 
 	// MQTT brokers, as their makers publish them, for brokers_test.go:
 	// Eclipse Mosquitto 2.1.2, NanoMQ 0.25.7, HiveMQ Community Edition

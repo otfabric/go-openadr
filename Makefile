@@ -132,7 +132,7 @@ fuzz: ## Run every fuzz target for FUZZTIME (default 30s; targets discovered, ne
 		done; \
 	done
 
-# Reference implementations for 'make interop': otfabric/openadr-interop v0.8.7
+# Reference implementations for 'make interop': otfabric/openadr-interop v0.8.8
 # (the OpenLEADR VTN v0.2.8 with a Mosquitto broker, the ElaadNL
 # openadr3-client 2.4.2, OpenLEADR v0.1.4 for OpenADR 3.0.1, and cB-Sigma
 # openadr v0.2.1, a VTN and clients), pinned by multi-arch index digest.
@@ -144,10 +144,10 @@ fuzz: ## Run every fuzz target for FUZZTIME (default 30s; targets discovered, ne
 # passing by skipping would say nothing.
 # Override to test other builds, e.g. the local ones of a checkout of that repository:
 #   make interop OPENADR_INTEROP_OPENLEADR_IMAGE=ghcr.io/otfabric/openadr-interop-openleadr:dev
-OPENADR_INTEROP_OPENLEADR_IMAGE ?= ghcr.io/otfabric/openadr-interop-openleadr@sha256:b11f25bf2bf6990199e674723a92dbab0fdc992d212b9e2638fc5a4cb57841c1
-OPENADR_INTEROP_ELAADNL_IMAGE   ?= ghcr.io/otfabric/openadr-interop-elaadnl@sha256:9d9725d4e476d7641afc7b6d027d52c0dbf03f66c47e64b8a24671cedc99ed73
-OPENADR_INTEROP_OPENLEADR301_IMAGE ?= ghcr.io/otfabric/openadr-interop-openleadr301@sha256:665caa98eae756a61cd58b474b2037cfd9ddb4f061d5fc416d207451f60face5
-OPENADR_INTEROP_CBSIGMA_IMAGE   ?= ghcr.io/otfabric/openadr-interop-cbsigma@sha256:3555d14ecc1e64048394e95218e777464d8bc72ac3eca8466ba6fe7676ef1123
+OPENADR_INTEROP_OPENLEADR_IMAGE ?= ghcr.io/otfabric/openadr-interop-openleadr@sha256:b57fecc00a90e4e66dead9c00e975791ad476190ff3d5fd6ed5662ccc8f62052
+OPENADR_INTEROP_ELAADNL_IMAGE   ?= ghcr.io/otfabric/openadr-interop-elaadnl@sha256:23c54501172fae27e9e6be87c6efd32c36347a9c76e340df482177716e25e430
+OPENADR_INTEROP_OPENLEADR301_IMAGE ?= ghcr.io/otfabric/openadr-interop-openleadr301@sha256:06625f10c0081044c7008bd24dc5ae3f6066fdeb89835a08cea7241707f8c8f1
+OPENADR_INTEROP_CBSIGMA_IMAGE   ?= ghcr.io/otfabric/openadr-interop-cbsigma@sha256:f5b967289f4cffffcf54a3b5d1df2143979bc0bea2fe8de9e462a88d5f282796
 
 test-interop: ## Run the interop suite: OpenLEADR (3.1.0 and 3.0.1), ElaadNL and cB-Sigma reference images, and four MQTT brokers (needs Docker)
 	@echo "Running interop tests against $(OPENADR_INTEROP_OPENLEADR_IMAGE), $(OPENADR_INTEROP_ELAADNL_IMAGE), $(OPENADR_INTEROP_OPENLEADR301_IMAGE) and $(OPENADR_INTEROP_CBSIGMA_IMAGE)"

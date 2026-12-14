@@ -1,5 +1,26 @@
 # go-openadr Releases
 
+## v0.16.2
+
+**Date:** 2026-12-14
+**Previous release:** v0.16.1
+
+The interop suite moves to openadr-interop v0.8.8. The library does not change.
+
+### Changed
+
+- **The interop suite pins openadr-interop v0.8.8** (contract 1.5, unchanged), which it had at v0.8.7. The Makefile, `interop/harness_test.go` and the Interop workflow take the four reference images by the digests its release publishes, which `docker buildx imagetools inspect` confirms for each `:v0.8.8` tag. v0.8.8 moves that repository's own-stack adapter to go-openadr v0.16.1; its reference images are those of v0.8.7 rebuilt under the new version: the adapters, the upstream pins (OpenLEADR v0.2.8 and v0.1.4, ElaadNL openadr3-client 2.4.2, cB-Sigma openadr v0.2.1), the base images and the fixtures do not change.
+
+### Verification
+
+- `make interop` passes against the v0.8.8 images (linux/arm64 containers on macOS, run alone on the Docker daemon): `ok github.com/otfabric/go-openadr/interop 617.635s`.
+
+### Documentation
+
+- INTEROP.md names openadr-interop v0.8.8.
+
+---
+
 ## v0.16.1
 
 **Date:** 2026-12-14
