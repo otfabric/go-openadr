@@ -32,8 +32,9 @@ const (
 	// shutdownLimit bounds Shutdown, whatever its context.
 	shutdownLimit = 30 * time.Second
 	// stuckMost is how many calls of one kind given up on may run in all
-	// (see gate): the reads and the decisions of the preparation of
-	// notifications, Config.Now, and the store calls of writes.
+	// (see gate and writeGate): the reads and the decisions of the
+	// preparation of notifications, Config.Now, and the store calls of
+	// writes.
 	stuckMost = 16
 	// nowWait bounds a call of Config.Now on the goroutine of the outbox.
 	nowWait = time.Second
@@ -66,7 +67,10 @@ type ServerStats struct {
 	// owner (the same subscriber, for the Authorizer's decisions about
 	// notifications; the same object, for the store calls of a write; any
 	// other read of the preparation, or Config.Now), nor any of that kind
-	// while 16 run.
+	// while 16 run. Of the store calls of writes, those of one client take
+	// at most 2 of the 16: while 2 of its writes run, no other write of
+	// that client is made, of any object, and those of other clients are
+	// (since v0.17.0).
 	AbandonedCalls, AbandonedCallsRunning uint64
 	// CallsRefused counts the calls of the application's code that were
 	// not made because of the calls given up on that still ran, or because
@@ -126,10 +130,10 @@ type ServerStats struct {
 // every gate.
 func (s *Server) stuckRunning() int {
 	n := 0
-	for _, g := range []*gate{&s.webhookGate, &s.mqttGate, &s.addGate, &s.outboxGate, &s.senderGate, &s.readGate, &s.nowGate, &s.decisionGate, &s.commitGate} {
+	for _, g := range []*gate{&s.webhookGate, &s.mqttGate, &s.addGate, &s.outboxGate, &s.senderGate, &s.readGate, &s.nowGate, &s.decisionGate} {
 		n += g.running()
 	}
-	return n
+	return n + s.commitGate.running()
 }
 
 // stats are the counters of ServerStats.
@@ -205,10 +209,11 @@ type commitState struct {
 
 // commit runs f, the store calls of a write that holds the reservations
 // release gives back, on a goroutine of its own, for at most StoreTimeout
-// and as long as ctx lets it. owner is the object written: while store
-// calls of a write of it that were given up on have not returned, or those
-// of stuckMost writes, f is not called, the reservations are released and
-// the write fails with errStoreBusy (counted in CallsRefused). When f returns in time, commit releases the
+// and as long as ctx lets it. While store calls of a write of object that
+// were given up on have not returned, or those of as many writes of client
+// as its share, or of stuckMost writes of all clients (see writeGate), f is
+// not called, the reservations are released and the write fails with
+// errStoreBusy (counted in CallsRefused). When f returns in time, commit releases the
 // reservations and returns f's error, and abandoned is false; when f did
 // not return normally, it returns its Failure as fail, for the caller to
 // end its own goroutine the same way once it has handed in its ticket
@@ -219,8 +224,8 @@ type commitState struct {
 // returns. Then, on f's goroutine, they are released and later is called
 // with f's error: it hands over the write's notifications, or ends its
 // ticket. The request has long been answered.
-func (s *Server) commit(ctx context.Context, owner string, release func(), f func(ctx context.Context) error, later func(err error)) (abandoned bool, fail *guard.Failure, err error) {
-	if !s.commitGate.admit(owner) {
+func (s *Server) commit(ctx context.Context, client, object string, release func(), f func(ctx context.Context) error, later func(err error)) (abandoned bool, fail *guard.Failure, err error) {
+	if !s.commitGate.admit(client, object) {
 		release()
 		s.stats.refused.Add(1)
 		return false, nil, errStoreBusy
@@ -244,7 +249,7 @@ func (s *Server) commit(ctx context.Context, owner string, release func(), f fun
 			}
 			st.mu.Unlock()
 			cancel()
-			s.commitGate.returned(owner)
+			s.commitGate.returned(client, object)
 			if fail, ok := errors.AsType[*guard.Failure](ferr); ok {
 				s.logger.Report(fail)
 			}
@@ -262,7 +267,7 @@ func (s *Server) commit(ctx context.Context, owner string, release func(), f fun
 		st.mu.Lock()
 		if !st.returned {
 			st.abandoned = true
-			s.commitGate.abandoned(owner)
+			s.commitGate.abandoned(client, object)
 			st.mu.Unlock()
 			s.stats.uncertain.Add(1)
 			s.stats.abandoned.Add(1)

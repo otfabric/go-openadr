@@ -1,5 +1,41 @@
 # go-openadr Releases
 
+## v0.17.0
+
+**Date:** 2026-12-24
+**Previous release:** v0.16.2
+
+A minor release that gives each client a share of two budgets of v0.14.0: the store calls of writes, and the requests of a webhook sender's `HTTPClient`, that were given up on and have not returned. The budgets themselves (16, and four times `Workers`) do not change. No dependency changes.
+
+Who notices: a program that embeds the VTN with a store that does not return when its context ends, or that uses `webhook.Sender` with owners (`SendFor`, as the VTN does) and an `HTTPClient` whose requests do not. With a store and an `HTTPClient` that end with their context nothing changes.
+
+### Breaking
+
+- **A client has a share of the writes whose store calls were given up on.** Before: while the store calls of a write that was answered 504 ran, no other write of the same object was made, and none of any object while those of 16 writes ran. Now: also, while those of 2 writes of one client run, its other writes, of any object, are answered 503 at once (`the store has not returned from earlier writes`, `ServerStats.CallsRefused`), and one client counts for at most 2 of the 16, also when more of its writes were under way together. Who notices: a client of a VTN whose store ignores its context, which is answered 503 after 2 such writes where it was after 16. The share cannot be configured.
+- **An owner has a share of the abandoned requests of `webhook.Sender`.** Before: while a request of the `HTTPClient` that was abandoned ran, no other was made to the same webhook host, and none to any host while four times `Workers` of them ran. Now: also, an owner has at most an eighth of that, half of `Workers` (at least one; 4 with the default 8), that have not returned; past that its attempts fail without a request, as those the webhook did not answer, and are counted (`SenderStats.RequestsNotMade` and `OwnerRequestsNotMade`), and the requests of other owners are made. A notification without an owner (`Send`, `SendConfirmed`) counts in all only, as before. Who notices: a program whose `HTTPClient` transport ignores the request's context, for an owner with webhooks on several hosts that do not answer. The share follows `Workers` and cannot be configured apart.
+
+### Added
+
+- `notification/webhook`: `SenderStats.OwnerRequestsNotMade`, the attempts among `RequestsNotMade` that were not made because of the share of their owner.
+
+### Fixed
+
+- **`webhook.Sender`: a webhook host could stay blocked.** A request of the `HTTPClient` that returned at the moment it was given up on could be counted as running for good, and no request was made to its host again until a new Sender. It is now counted correctly in either order.
+
+### Tests
+
+New, deterministic (`testing/synctest` and gates the test opens):
+
+- `server`: `TestWritesOfOneClientLeaveOthersTheirPlace` (writes one by one and at once), `TestWritesOfAClientAtItsShare`, `TestWriteGateShareIsBelowTheMost` (budgets from 2 to 32).
+- `notification/webhook`: `TestSenderAbandonedRequestsOfOneOwnerLeaveOthersTheirPlace` (1 to 32 workers), `TestSenderOwnerAtItsShareOfAbandonedRequests`, `TestSenderAbandonedRequestsOfAllOwnersHaveATotal`, `TestRequestReturnedBeforeAbandonedIsCounted`.
+- Changed: `TestWriteStoreCallsHaveABudget` makes its 20 writes as ten clients, two each, since one client no longer reaches the budget of 16.
+
+### Documentation
+
+- API.md, ERRORS.md (the detail of the 503), LIMITATIONS.md, OBSERVABILITY.md and TESTING.md (C5, C6) name the shares; docs/api regenerated.
+
+---
+
 ## v0.16.2
 
 **Date:** 2026-12-14

@@ -131,11 +131,13 @@ type SenderStats struct {
 	AbandonedRequests, AbandonedRequestsRunning uint64
 	// RequestsNotMade counts attempts that failed without a request,
 	// because a request of the SenderConfig.HTTPClient to the same webhook
-	// host, or four times Workers of them in all, had been abandoned and
-	// had not returned yet. Such an attempt fails as one the webhook did
-	// not answer: the notification is attempted again, as far as Attempts
-	// lets it.
-	RequestsNotMade uint64
+	// host, as many of the same owner as its share (see Sender), or four
+	// times Workers of them in all, had been abandoned and had not returned
+	// yet. Such an attempt fails as one the webhook did not answer: the
+	// notification is attempted again, as far as Attempts lets it.
+	// OwnerRequestsNotMade (since v0.17.0) counts those of them not made
+	// because of the share of their owner.
+	RequestsNotMade, OwnerRequestsNotMade uint64
 	// ObservationsDropped counts callbacks of the Metrics and log entries
 	// not made because ObservationQueue (or, for the security reports, 64)
 	// were waiting; ObservationsDiscarded those still waiting when Close
@@ -169,7 +171,11 @@ type SenderStats struct {
 // in all, a notification of an owner takes the place of the newest
 // notification of the owner with the most waiting, which is dropped, if
 // that owner has more waiting: owners with a backlog do not keep out
-// those without one.
+// those without one. Of the requests of a SenderConfig.HTTPClient that were
+// abandoned and have not returned (at most four times Workers in all), those
+// of one owner are at most an eighth, half of Workers (at least one): past
+// that no request is made for that owner until one returns, and those of
+// other owners are.
 //
 // The application's code that reports what became of a notification (the
 // Metrics, the Logger's handler, the done function of SendConfirmed) never
@@ -220,16 +226,21 @@ type Sender struct {
 	stopped context.Context
 	abort   context.CancelFunc
 
-	delivered, failedCount, dropped, abandonedRequests, requestsNotMade atomic.Uint64
+	delivered, failedCount, dropped, abandonedRequests, requestsNotMade, ownerNotMade atomic.Uint64
 
 	// stuck counts, by webhook host, the requests of an HTTPClient of the
 	// application that were abandoned and have not returned; stuckTotal
 	// all of them. While a host has one, no request is made to it; while
-	// stuckMost run, none is made to a host that has none.
-	stuckMu    sync.Mutex
-	stuck      map[string]int
-	stuckTotal int
-	stuckMost  int
+	// stuckMost run, none is made to a host that has none. ownerRequests
+	// counts, by owner when not empty, the requests of the HTTPClient that
+	// have not returned, on their way or abandoned: an owner has at most
+	// stuckPerOwner, which is below stuckMost.
+	stuckMu       sync.Mutex
+	stuck         map[string]int
+	stuckTotal    int
+	stuckMost     int
+	ownerRequests map[string]int
+	stuckPerOwner int
 }
 
 type delivery struct {
@@ -396,12 +407,14 @@ func NewSender(cfg SenderConfig) *Sender {
 		perHost: cfg.Queue, total: capacity(cfg.Queue, cfg.Workers),
 		lanes: make(map[string]*lane), hosts: make(map[string]*host), owners: make(map[string]*account),
 		running: cfg.Workers, idle: make(chan struct{}),
-		stuck: make(map[string]int), stuckMost: 4 * cfg.Workers,
+		stuck: make(map[string]int), stuckMost: 4 * cfg.Workers, ownerRequests: make(map[string]int),
 	}
-	// The share of one owner: an eighth of the workers and of what may
-	// wait (at least one worker, and no less than Queue).
+	// The share of one owner: an eighth of the workers, of what may wait
+	// and of the abandoned requests (at least one worker and one request,
+	// and no less than Queue).
 	s.perOwner = max(s.perHost, s.total/8)
 	s.ownerInFlight = max(1, cfg.Workers/8)
+	s.stuckPerOwner = max(1, s.stuckMost/8)
 	s.observe = ilane.New(cfg.ObservationQueue, s.logger)
 	s.reports = ilane.NewReporting(securityQueue, s.report)
 	s.dones = ilane.New(1, s.logger)
@@ -947,8 +960,9 @@ func (s *Sender) Stats() SenderStats {
 	return SenderStats{
 		Delivered: s.delivered.Load(), Failed: s.failedCount.Load(), Dropped: s.dropped.Load(),
 		AbandonedRequests:        s.abandonedRequests.Load(),
-		AbandonedRequestsRunning: uint64(s.stuckRunning()),
+		AbandonedRequestsRunning: uint64(max(0, s.stuckRunning())),
 		RequestsNotMade:          s.requestsNotMade.Load(),
+		OwnerRequestsNotMade:     s.ownerNotMade.Load(),
 		ObservationsDropped:      o.Dropped + r.Dropped, ObservationsDiscarded: o.Discarded + r.Discarded,
 		SecurityEventsDropped: r.Dropped, SecurityEventsDiscarded: r.Discarded,
 		AbandonedCallbacks:      o.Abandoned + r.Abandoned + d.Abandoned,
@@ -1138,9 +1152,12 @@ func (s *Sender) post(d *delivery) (retry bool, after time.Duration, err error) 
 		})
 		defer timer()
 		host := hostOf(d.url)
-		if !s.admitRequest(host) {
+		if err := s.admitRequest(host, d.owner); err != nil {
 			s.requestsNotMade.Add(1)
-			return true, 0, errRequestNotMade
+			if err == errOwnerRequestNotMade {
+				s.ownerNotMade.Add(1)
+			}
+			return true, 0, err
 		}
 		// 0: running, 1: returned, 2: abandoned.
 		var state atomic.Int32
@@ -1148,6 +1165,7 @@ func (s *Sender) post(d *delivery) (retry bool, after time.Duration, err error) 
 		var ok bool
 		ans, fail, ok = guard.Within(bound, "SenderConfig.HTTPClient", func() answer {
 			defer func() {
+				s.ownerRequestReturned(d.owner)
 				if !state.CompareAndSwap(0, 1) {
 					s.requestReturned(host)
 				}
@@ -1184,29 +1202,61 @@ func (s *Sender) post(d *delivery) (retry bool, after time.Duration, err error) 
 // because an abandoned request of the HTTPClient holds its place.
 var errRequestNotMade = errors.New("webhook: no request made: an earlier request of the HTTP client to this host, or too many in all, did not return")
 
-// admitRequest reports whether a request of the application's HTTPClient
-// may be made to host: not while one to host that was abandoned runs, nor
-// while stuckMost of them run.
-func (s *Sender) admitRequest(host string) bool {
+// errOwnerRequestNotMade is errRequestNotMade for an owner at its share.
+var errOwnerRequestNotMade = errors.New("webhook: no request made: too many earlier requests of the HTTP client for this owner did not return")
+
+// admitRequest takes a place for a request of the application's HTTPClient
+// to host for owner, which ownerRequestReturned gives back, or returns why
+// it may not be made: not while one to host that was abandoned runs, nor
+// while owner has stuckPerOwner that have not returned, nor while stuckMost
+// abandoned ones run.
+func (s *Sender) admitRequest(host, owner string) error {
 	s.stuckMu.Lock()
 	defer s.stuckMu.Unlock()
-	return s.stuck[host] <= 0 && s.stuckTotal < s.stuckMost
+	switch {
+	case s.stuck[host] > 0:
+		return errRequestNotMade
+	case owner != "" && s.ownerRequests[owner] >= s.stuckPerOwner:
+		return errOwnerRequestNotMade
+	case s.stuckTotal >= s.stuckMost:
+		return errRequestNotMade
+	}
+	if owner != "" {
+		s.ownerRequests[owner]++
+	}
+	return nil
+}
+
+// ownerRequestReturned accounts for a request for owner that has returned,
+// whether or not it was abandoned.
+func (s *Sender) ownerRequestReturned(owner string) {
+	if owner == "" {
+		return
+	}
+	s.stuckMu.Lock()
+	defer s.stuckMu.Unlock()
+	if s.ownerRequests[owner]--; s.ownerRequests[owner] <= 0 {
+		delete(s.ownerRequests, owner)
+	}
 }
 
 // requestAbandoned accounts for a request to host that was abandoned.
 func (s *Sender) requestAbandoned(host string) {
 	s.stuckMu.Lock()
 	defer s.stuckMu.Unlock()
-	s.stuck[host]++
+	if s.stuck[host]++; s.stuck[host] == 0 {
+		delete(s.stuck, host)
+	}
 	s.stuckTotal++
 }
 
 // requestReturned accounts for an abandoned request to host that has
-// returned.
+// returned. It can run before requestAbandoned for the same request: the
+// count is then below zero until that call.
 func (s *Sender) requestReturned(host string) {
 	s.stuckMu.Lock()
 	defer s.stuckMu.Unlock()
-	if s.stuck[host]--; s.stuck[host] <= 0 {
+	if s.stuck[host]--; s.stuck[host] == 0 {
 		delete(s.stuck, host)
 	}
 	s.stuckTotal--
