@@ -18,12 +18,16 @@ Who notices: a program that embeds the VTN with a store that does not return whe
 
 - `notification/webhook`: `SenderStats.OwnerRequestsNotMade`, the attempts among `RequestsNotMade` that were not made because of the share of their owner.
 
+### Fixed
+
+- **`webhook.Sender`: a webhook host could stay blocked.** A request of the `HTTPClient` that returned at the moment it was given up on could be counted as running for good, and no request was made to its host again until a new Sender. It is now counted correctly in either order.
+
 ### Tests
 
 New, deterministic (`testing/synctest` and gates the test opens):
 
 - `server`: `TestWritesOfOneClientLeaveOthersTheirPlace` (writes one by one and at once), `TestWritesOfAClientAtItsShare`, `TestWriteGateShareIsBelowTheMost` (budgets from 2 to 32).
-- `notification/webhook`: `TestSenderAbandonedRequestsOfOneOwnerLeaveOthersTheirPlace` (1 to 32 workers), `TestSenderOwnerAtItsShareOfAbandonedRequests`, `TestSenderAbandonedRequestsOfAllOwnersHaveATotal`.
+- `notification/webhook`: `TestSenderAbandonedRequestsOfOneOwnerLeaveOthersTheirPlace` (1 to 32 workers), `TestSenderOwnerAtItsShareOfAbandonedRequests`, `TestSenderAbandonedRequestsOfAllOwnersHaveATotal`, `TestRequestReturnedBeforeAbandonedIsCounted`.
 - Changed: `TestWriteStoreCallsHaveABudget` makes its 20 writes as ten clients, two each, since one client no longer reaches the budget of 16.
 
 ### Documentation

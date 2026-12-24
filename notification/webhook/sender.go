@@ -960,7 +960,7 @@ func (s *Sender) Stats() SenderStats {
 	return SenderStats{
 		Delivered: s.delivered.Load(), Failed: s.failedCount.Load(), Dropped: s.dropped.Load(),
 		AbandonedRequests:        s.abandonedRequests.Load(),
-		AbandonedRequestsRunning: uint64(s.stuckRunning()),
+		AbandonedRequestsRunning: uint64(max(0, s.stuckRunning())),
 		RequestsNotMade:          s.requestsNotMade.Load(),
 		OwnerRequestsNotMade:     s.ownerNotMade.Load(),
 		ObservationsDropped:      o.Dropped + r.Dropped, ObservationsDiscarded: o.Discarded + r.Discarded,
@@ -1244,16 +1244,19 @@ func (s *Sender) ownerRequestReturned(owner string) {
 func (s *Sender) requestAbandoned(host string) {
 	s.stuckMu.Lock()
 	defer s.stuckMu.Unlock()
-	s.stuck[host]++
+	if s.stuck[host]++; s.stuck[host] == 0 {
+		delete(s.stuck, host)
+	}
 	s.stuckTotal++
 }
 
 // requestReturned accounts for an abandoned request to host that has
-// returned.
+// returned. It can run before requestAbandoned for the same request: the
+// count is then below zero until that call.
 func (s *Sender) requestReturned(host string) {
 	s.stuckMu.Lock()
 	defer s.stuckMu.Unlock()
-	if s.stuck[host]--; s.stuck[host] <= 0 {
+	if s.stuck[host]--; s.stuck[host] == 0 {
 		delete(s.stuck, host)
 	}
 	s.stuckTotal--
