@@ -340,8 +340,9 @@ type Server struct {
 	// readGate and nowGate bound the store reads of the preparation of
 	// notifications and the calls of Config.Now; decisionGate the
 	// Authorizer's decisions about notifications, by subscriber;
-	// commitGate the store calls of writes, by object.
-	readGate, nowGate, decisionGate, commitGate gate
+	// commitGate the store calls of writes, by object and by client.
+	readGate, nowGate, decisionGate gate
+	commitGate                      writeGate
 
 	// decisionTimeout is Config.DecisionTimeout, and the hooks the
 	// decision hooks of requests (see decide.Hook).

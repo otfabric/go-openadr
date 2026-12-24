@@ -71,9 +71,14 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   is abandoned a second after the request's `Timeout`, or at once when
   `Close(ctx)` runs out of time, and keeps its goroutine until it returns.
   While it runs, no other request is made to the same webhook host, nor to
-  any host while four times `Workers` of them run: those attempts fail
-  without a request (`SenderStats.RequestsNotMade`), and the notifications
-  are given up once their `Attempts` are used.
+  any host for an owner that has half of `Workers` (at least one) that
+  have not returned, nor to any host while four times `Workers` of them
+  run in all: those attempts fail without a request
+  (`SenderStats.RequestsNotMade`, and `OwnerRequestsNotMade` for the share
+  of the owner), and the notifications are given up once their `Attempts`
+  are used. None of these can be configured but by `Workers`. A
+  notification without an owner (`Send`, `SendConfirmed`) counts in all
+  only.
 - `Close` of `webhook.Sender` and `mqtt.Publisher`, and `Shutdown` of the
   VTN and of the MQTT and WebSocket `Subscriber`s, wait at most 30 seconds
   whatever their context, a bound that cannot be configured; past it they
@@ -140,13 +145,16 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   their bound, when they ignore their context are budgeted the same way:
   the `Authorizer`'s decisions about notifications, at most one given up
   on per subscriber and 16 in all; the store calls of writes, one per
-  object and 16 in all; and the reads of the store and the calls of
+  object, 2 per client and 16 in all; and the reads of the store and the calls of
   `Config.Now` that prepare notifications, and those of `Config.Now` by
   the outbox, one of each in all (`ServerStats.AbandonedCallsRunning`).
   None of these can be configured.
   Past that the call is not made, and counted (`CallsRefused`): a
   notification is refused (`NotificationsUndecided`), a read fails, a
-  write is answered 503 at once.
+  write is answered 503 at once. Writes that were under way at
+  the same time can all be given up on, so more than 2 of one client, and
+  more than 16 in all, can run; those of one client take at most 2 of the
+  16 places, and no other write of it is made until fewer than 2 run.
 - The decision hooks of a request (`Validator`, `Limiter`, the
   `Authorizer` of a request, the `Verify` of `Config.Webhooks`) and
   `webhook.Handler.Authorize` run on a goroutine of their own, within

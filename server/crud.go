@@ -208,7 +208,7 @@ func (k kind[T, F]) admitNew(ctx context.Context, s *Server, id auth.Identity, v
 	}
 	objectID := newID()
 	stored := v
-	err = s.writeReserved(ctx, k.createKeys(admitted), objectKey(k.objType, objectID), func(ctx context.Context) error {
+	err = s.writeReserved(ctx, id.ClientID, k.createKeys(admitted), objectKey(k.objType, objectID), func(ctx context.Context) error {
 		if k.admit != nil {
 			var err error
 			if stored, err = k.admit(ctx, id, v, form, nil); err != nil {
@@ -284,7 +284,7 @@ func (k kind[T, F]) replace(r *http.Request, s *Server, id auth.Identity, v T, f
 		keys = append(keys, k.parents(v)...)
 	}
 	stored := v
-	err = s.writeReserved(r.Context(), keys, key, func(ctx context.Context) error {
+	err = s.writeReserved(r.Context(), id.ClientID, keys, key, func(ctx context.Context) error {
 		old, err := k.findID(ctx, id, objectID)
 		if err != nil {
 			return err
@@ -338,7 +338,7 @@ func (k kind[T, F]) delete(r *http.Request, s *Server, id auth.Identity) (T, err
 		return zero, err
 	}
 	key := objectKey(k.objType, objectID)
-	err = s.writeReserved(r.Context(), []string{key}, key, func(ctx context.Context) error {
+	err = s.writeReserved(r.Context(), id.ClientID, []string{key}, key, func(ctx context.Context) error {
 		v, err := k.findID(ctx, id, objectID)
 		if err != nil {
 			return err
@@ -352,20 +352,21 @@ func (k kind[T, F]) delete(r *http.Request, s *Server, id auth.Identity) (T, err
 	return gone, nil
 }
 
-// writeReserved makes a write: it reserves keys (see reservations), takes
+// writeReserved makes a write of client: it reserves keys (see
+// reservations), takes
 // the ticket of the object key names (see tickets) and runs f, the write's
 // store calls, within Config.StoreTimeout (see commit). When f succeeds,
 // notify prepares the write's notifications and hands in its ticket: on
 // the request's goroutine before writeReserved returns, or, for a write
 // answered before f returned (errUncertain), on f's goroutine once it has.
 // When f fails the ticket is handed in empty.
-func (s *Server) writeReserved(ctx context.Context, keys []string, key string, f func(context.Context) error, notify func(context.Context, *ticket)) error {
+func (s *Server) writeReserved(ctx context.Context, client string, keys []string, key string, f func(context.Context) error, notify func(context.Context, *ticket)) error {
 	release, err := s.reserved.reserve(ctx, keys)
 	if err != nil {
 		return err
 	}
 	tk := s.take(key)
-	abandoned, fail, err := s.commit(ctx, key, release, f, func(err error) {
+	abandoned, fail, err := s.commit(ctx, client, key, release, f, func(err error) {
 		if err != nil {
 			s.handIn(tk, nil)
 			return

@@ -608,7 +608,7 @@ func (s *Server) updateSubscription(w http.ResponseWriter, r *http.Request, id a
 	sub.Metadata = s.modified(old.Metadata)
 	rec := storage.SubscriptionRecord{Subscription: sub, ReadsAll: old.ReadsAll}
 	key := objectKey(openadr.ObjectSubscription, old.ID)
-	err = s.writeReserved(r.Context(), []string{key}, key, func(ctx context.Context) error {
+	err = s.writeReserved(r.Context(), id.ClientID, []string{key}, key, func(ctx context.Context) error {
 		return s.store.Subscriptions().Update(ctx, rec)
 	}, func(ctx context.Context, tk *ticket) {
 		s.notify(ctx, tk, openadr.OperationUpdate, subscriptionSubject(sub))
@@ -628,7 +628,7 @@ func (s *Server) deleteSubscription(w http.ResponseWriter, r *http.Request, id a
 	var gone storage.SubscriptionRecord
 	if err == nil {
 		key := objectKey(openadr.ObjectSubscription, rec.ID)
-		err = s.writeReserved(r.Context(), []string{key}, key, func(ctx context.Context) error {
+		err = s.writeReserved(r.Context(), id.ClientID, []string{key}, key, func(ctx context.Context) error {
 			var err error
 			gone, err = s.store.Subscriptions().Delete(ctx, rec.ID)
 			return err
@@ -707,7 +707,7 @@ func (s *Server) storeSubscription(ctx context.Context, rec storage.Subscription
 	if q.max > 0 {
 		keys = []string{quotaKey(q.noun, rec.ClientID)}
 	}
-	return s.writeReserved(ctx, keys, objectKey(openadr.ObjectSubscription, rec.ID), func(ctx context.Context) error {
+	return s.writeReserved(ctx, rec.ClientID, keys, objectKey(openadr.ObjectSubscription, rec.ID), func(ctx context.Context) error {
 		if q.max > 0 {
 			if err := q.admit(ctx, rec.ClientID); err != nil {
 				return err

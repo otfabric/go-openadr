@@ -337,7 +337,10 @@ topic operations without `Config.MQTT`, `/notifiers` without any of them,
 shuts down; or a create, update or delete could not be done in time, with
 one of these details: `another write of the same object did not end in
 time`, after `Config.WriteWait`; `too many writes of the same object are
-waiting`, with 16 waiting), and 504 (a create, update or delete whose
+waiting`, with 16 waiting; `the store has not returned from earlier
+writes`, while store calls of earlier writes that were answered 504 run:
+those of a write of the same object, of 2 writes of the same client, or of
+16 writes in all), and 504 (a create, update or delete whose
 store did not answer within `Config.StoreTimeout`, with the detail `the
 store did not answer in time; the write may still take effect`).
 

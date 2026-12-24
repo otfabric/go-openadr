@@ -504,21 +504,21 @@ func (s lbProgStore) Programs() storage.Collection[openadr.Program, storage.Prog
 
 // The store calls of writes that ignore their context are given up at
 // StoreTimeout (the write is answered 504, it may still take effect); at
-// most 16 of them run: past that, a write is answered 503 at once without
-// a store call, and counted.
+// most 16 of them run, here two of each of eight clients: past that, a
+// write is answered 503 at once without a store call, and counted.
 func TestWriteStoreCallsHaveABudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newLBGate()
 		defer g.open()
 		mem := storage.NewMemory()
-		vtn := lbVTN(t, server.Config{Store: lbProgStore{Store: mem, programs: &lbPrograms{Collection: mem.Programs(), g: g}}})
+		vtn := lbVTN(t, server.Config{Validator: shareTokens, Store: lbProgStore{Store: mem, programs: &lbPrograms{Collection: mem.Programs(), g: g}}})
 		const writes = 20
 		for i := range writes {
 			want := http.StatusGatewayTimeout
 			if i >= 16 {
 				want = http.StatusServiceUnavailable
 			}
-			if r := lbCall(vtn, "POST", "/programs", "bl", fmt.Sprintf(`{"programName":"p%d"}`, i), ""); r.status != want {
+			if r := lbCall(vtn, "POST", "/programs", fmt.Sprintf("bl%d", i/2), fmt.Sprintf(`{"programName":"p%d"}`, i), ""); r.status != want {
 				t.Errorf("write %d = %d %s, want %d", i, r.status, r.body, want)
 			}
 		}

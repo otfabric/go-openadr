@@ -81,6 +81,73 @@ func (g *gate) returned(owner string) {
 	g.total--
 }
 
+// writeGate bounds the store calls of writes that commit gave up on and
+// that have not returned, by object and by client. While those of a write
+// of an object run, no other write of it is made. A client has a share of
+// the most there may be in all, below it: a client at its share makes no
+// write until one returns, and the writes of other clients go on. Writes
+// that were under way together can all be given up on: those of a client
+// beyond its share count as running, but take no place of the others.
+type writeGate struct {
+	most    int
+	mu      sync.Mutex
+	objects map[string]int
+	clients map[string]int
+	// taken is how many of most are taken: of each client, at most its
+	// share. total is how many run.
+	taken, total int
+}
+
+// share is what one client may take of most: an eighth, and at least one.
+func (g *writeGate) share() int { return max(1, g.most/8) }
+
+// admit reports whether a write of object by client may be made.
+func (g *writeGate) admit(client, object string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.objects[object] == 0 && g.clients[client] < g.share() && g.taken < g.most
+}
+
+// abandoned accounts for a write that was given up on and whose store
+// calls have not returned.
+func (g *writeGate) abandoned(client, object string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.objects == nil {
+		g.objects, g.clients = map[string]int{}, map[string]int{}
+	}
+	g.objects[object]++
+	if g.clients[client]++; g.clients[client] <= g.share() {
+		g.taken++
+	}
+	g.total++
+}
+
+// returned accounts for a write given up on whose store calls have
+// returned. It is called after abandoned for the same write.
+func (g *writeGate) returned(client, object string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.objects[object]--; g.objects[object] == 0 {
+		delete(g.objects, object)
+	}
+	if g.clients[client]--; g.clients[client] < g.share() {
+		g.taken--
+	}
+	if g.clients[client] == 0 {
+		delete(g.clients, client)
+	}
+	g.total--
+}
+
+// running returns the number of writes given up on whose store calls have
+// not returned.
+func (g *writeGate) running() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.total
+}
+
 // errPrepNotCalled is the error of a read of the preparation of
 // notifications that was not made (see within).
 var errPrepNotCalled = errors.New("server: the store was not read: an earlier read that did not return in time still runs, or the preparation of notifications ran out of time")

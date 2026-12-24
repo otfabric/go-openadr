@@ -737,7 +737,7 @@ type Server struct {
 	// readGate and nowGate bound the store reads of the preparation of
 	// notifications and the calls of Config.Now; decisionGate the
 	// Authorizer's decisions about notifications, by subscriber;
-	// commitGate the store calls of writes, by object.
+	// commitGate the store calls of writes, by object and by client.
 
 	// decisionTimeout is Config.DecisionTimeout, and the hooks the
 	// decision hooks of requests (see decide.Hook).
@@ -831,7 +831,10 @@ type ServerStats struct {
 	// owner (the same subscriber, for the Authorizer's decisions about
 	// notifications; the same object, for the store calls of a write; any
 	// other read of the preparation, or Config.Now), nor any of that kind
-	// while 16 run.
+	// while 16 run. Of the store calls of writes, those of one client take
+	// at most 2 of the 16: while 2 of its writes run, no other write of
+	// that client is made, of any object, and those of other clients are
+	// (since v0.17.0).
 	AbandonedCalls, AbandonedCallsRunning uint64
 	// CallsRefused counts the calls of the application's code that were
 	// not made because of the calls given up on that still ran, or because

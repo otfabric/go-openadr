@@ -327,14 +327,17 @@ type Sender struct {
 	// stuck counts, by webhook host, the requests of an HTTPClient of the
 	// application that were abandoned and have not returned; stuckTotal
 	// all of them. While a host has one, no request is made to it; while
-	// stuckMost run, none is made to a host that has none.
+	// stuckMost run, none is made to a host that has none. ownerRequests
+	// counts, by owner when not empty, the requests of the HTTPClient that
+	// have not returned, on their way or abandoned: an owner has at most
+	// stuckPerOwner, which is below stuckMost.
 
 }
 ```
 
 Sender delivers notifications to webhooks. Notifications for one callback URL are delivered in the order they were sent, one at a time. A webhook host has at most one request on its way and at most Queue notifications waiting, and a notification that waits for its next attempt holds no worker: a webhook that is slow, down or asks to wait delays its own notifications and fills its own share of the queue, and nothing else.
 
-Notifications given with SendFor belong to an owner, such as the client of a VTN whose subscription they are for: an owner has at most an eighth of the workers (at least one) with a request on its way, and at most an eighth of what may wait in all (no less than Queue). So the webhooks of one owner, however many hosts they are on, slow or hanging, take one worker of the default eight: it takes as many owners as there are workers to hold them all, and then a notification of another owner waits at most for a request's Timeout. When what may wait is full in all, a notification of an owner takes the place of the newest notification of the owner with the most waiting, which is dropped, if that owner has more waiting: owners with a backlog do not keep out those without one.
+Notifications given with SendFor belong to an owner, such as the client of a VTN whose subscription they are for: an owner has at most an eighth of the workers (at least one) with a request on its way, and at most an eighth of what may wait in all (no less than Queue). So the webhooks of one owner, however many hosts they are on, slow or hanging, take one worker of the default eight: it takes as many owners as there are workers to hold them all, and then a notification of another owner waits at most for a request's Timeout. When what may wait is full in all, a notification of an owner takes the place of the newest notification of the owner with the most waiting, which is dropped, if that owner has more waiting: owners with a backlog do not keep out those without one. Of the requests of a SenderConfig.HTTPClient that were abandoned and have not returned (at most four times Workers in all), those of one owner are at most an eighth, half of Workers (at least one): past that no request is made for that owner until one returns, and those of other owners are.
 
 The application's code that reports what became of a notification (the Metrics, the Logger's handler, the done function of SendConfirmed) never runs on a worker: see Metrics and SendConfirmed.
 
@@ -467,11 +470,13 @@ type SenderStats struct {
 	AbandonedRequests, AbandonedRequestsRunning uint64
 	// RequestsNotMade counts attempts that failed without a request,
 	// because a request of the SenderConfig.HTTPClient to the same webhook
-	// host, or four times Workers of them in all, had been abandoned and
-	// had not returned yet. Such an attempt fails as one the webhook did
-	// not answer: the notification is attempted again, as far as Attempts
-	// lets it.
-	RequestsNotMade uint64
+	// host, as many of the same owner as its share (see Sender), or four
+	// times Workers of them in all, had been abandoned and had not returned
+	// yet. Such an attempt fails as one the webhook did not answer: the
+	// notification is attempted again, as far as Attempts lets it.
+	// OwnerRequestsNotMade (since v0.17.0) counts those of them not made
+	// because of the share of their owner.
+	RequestsNotMade, OwnerRequestsNotMade uint64
 	// ObservationsDropped counts callbacks of the Metrics and log entries
 	// not made because ObservationQueue (or, for the security reports, 64)
 	// were waiting; ObservationsDiscarded those still waiting when Close
