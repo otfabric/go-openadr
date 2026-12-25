@@ -27,6 +27,8 @@ It provides both sides of the REST API:
   the timing rules of the specification applied, and as CSV;
 - **`discovery`**: finding a VTN on the local network, and being found.
 
+New to OpenADR? Start with [PROTOCOL.md](PROTOCOL.md).
+
 ## The three roles
 
 An OpenADR 3 system has three kinds of participant, and this module has a
@@ -682,6 +684,7 @@ start,end,type,values
 
 ## Documentation
 
+- [PROTOCOL.md](PROTOCOL.md): OpenADR explained for newcomers
 - [API.md](API.md): the public API by package, and the behaviour that
   signatures do not show.
 - [ERRORS.md](ERRORS.md): every error a caller can get, and how to tell them
